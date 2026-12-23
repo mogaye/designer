@@ -9,6 +9,7 @@ import {
   toReactStyles,
 } from '../../core/styleCompiler';
 import { selectActivePage, useStudioStore } from '../../store/useStudioStore';
+import { hexToRgb, relativeLuminance } from '../../core/utils';
 import type { ElementType } from '../../types/studio';
 
 export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpointId: string }) {
@@ -32,6 +33,7 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
   const setContextMenu = useStudioStore((s) => s.setContextMenu);
   const addElement = useStudioStore((s) => s.addElement);
   const reparentNode = useStudioStore((s) => s.reparentNode);
+  const setActiveLeftTool = useStudioStore((s) => s.setActiveLeftTool);
 
   const nodeRef = useRef<HTMLDivElement | null>(null);
 
@@ -79,6 +81,17 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
   }
 
   Object.assign(cssStyles, timelineOverride);
+
+  // Garantit la lisibilité sur les cartes à fond sombre natif même sur une page blanche
+  if (
+    ['product-card', 'cart', 'modal', 'contact-form', 'signup-form', 'login-box', 'form'].includes(node.type) &&
+    !mergedCanonical.color
+  ) {
+    const bgRgb = mergedCanonical.backgroundColor ? hexToRgb(String(mergedCanonical.backgroundColor)) : null;
+    if (bgRgb && relativeLuminance(bgRgb) < 0.35) {
+      cssStyles.color = '#f8fafc';
+    }
+  }
 
   const handleClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -273,7 +286,7 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
         );
       case 'gallery':
         return (node.content.items || []).map((it) => (
-          <div key={it.id} style={{ borderRadius: 12, overflow: 'hidden', background: '#131722', border: '1px solid rgba(148,163,184,0.14)' }}>
+          <div key={it.id} style={{ borderRadius: 12, overflow: 'hidden', background: '#131722', color: '#f8fafc', border: '1px solid rgba(148,163,184,0.14)' }}>
             <img src={it.image} alt={it.title} style={{ width: '100%', height: 140, objectFit: 'cover', display: 'block' }} />
             <div style={{ padding: 10 }}>
               <div style={{ fontWeight: 600, fontSize: 13 }}>{it.title}</div>
@@ -287,7 +300,7 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
         return first ? (
           <div style={{ position: 'relative', width: '100%', height: 280 }}>
             <img src={first.image} alt={first.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-            <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(to top, rgba(9,11,18,.88), transparent)', display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', padding: 24 }}>
+            <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(to top, rgba(9,11,18,.88), transparent)', color: '#f8fafc', display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', padding: 24 }}>
               <div style={{ fontSize: 22, fontWeight: 700 }}>{first.title}</div>
               <div style={{ fontSize: 13, color: '#cbd5e1' }}>{first.body}</div>
             </div>
@@ -362,13 +375,13 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
       case 'counter':
         return (
           <>
-            <div style={{ fontSize: 38, fontWeight: 800, letterSpacing: '-0.03em', color: '#f8fafc' }}>{node.content.text}</div>
-            <div style={{ fontSize: 13, color: '#94a3b8' }}>{node.content.badgeText}</div>
+            <div style={{ fontSize: 38, fontWeight: 800, letterSpacing: '-0.03em', color: cssStyles.color || 'inherit' }}>{node.content.text}</div>
+            <div style={{ fontSize: 13, opacity: 0.72 }}>{node.content.badgeText}</div>
           </>
         );
       case 'accordion':
         return (node.content.items || []).map((it, idx) => (
-          <div key={it.id} style={{ border: '1px solid rgba(148,163,184,0.16)', borderRadius: 12, padding: '14px 18px', background: '#121622' }}>
+          <div key={it.id} style={{ border: '1px solid rgba(148,163,184,0.16)', borderRadius: 12, padding: '14px 18px', background: '#121622', color: '#f8fafc' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600, fontSize: 14 }}>
               <span>{it.title}</span>
               <span style={{ color: '#818cf8' }}>{idx === 0 ? '−' : '+'}</span>
@@ -381,19 +394,19 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
           <div>
             <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid rgba(148,163,184,0.18)', paddingBottom: 8 }}>
               {(node.content.items || []).map((it, i) => (
-                <span key={it.id} style={{ padding: '7px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600, background: i === 0 ? 'rgba(99,102,241,0.22)' : 'transparent', color: i === 0 ? '#a5b4fc' : '#94a3b8' }}>
+                <span key={it.id} style={{ padding: '7px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600, background: i === 0 ? 'rgba(99,102,241,0.22)' : 'transparent', color: i === 0 ? '#6366f1' : 'inherit', opacity: i === 0 ? 1 : 0.72 }}>
                   {it.title}
                 </span>
               ))}
             </div>
-            <div style={{ padding: '16px 4px', fontSize: 13.5, color: '#cbd5e1', lineHeight: 1.6 }}>
+            <div style={{ padding: '16px 4px', fontSize: 13.5, opacity: 0.85, lineHeight: 1.6 }}>
               {node.content.items?.[0]?.body}
             </div>
           </div>
         );
       case 'table':
         return (
-          <table style={{ width: '100%', borderCollapse: 'collapse', background: '#121622', fontSize: 13 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', background: '#121622', color: '#f8fafc', fontSize: 13 }}>
             <thead>
               <tr>
                 {(node.content.tableHeaders || []).map((h, i) => (
@@ -495,8 +508,8 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
       case 'search':
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, width: '100%' }}>
-            {node.content.text && <span style={{ fontSize: 12, color: '#cbd5e1' }}>{node.content.text}</span>}
-            <div style={{ padding: '9px 12px', minHeight: node.type === 'textarea' ? 76 : 'auto', borderRadius: 8, border: '1px solid rgba(148,163,184,0.22)', background: '#0c0f16', fontSize: 12.5, color: '#64748b' }}>
+            {node.content.text && <span style={{ fontSize: 12, opacity: 0.78 }}>{node.content.text}</span>}
+            <div style={{ padding: '9px 12px', minHeight: node.type === 'textarea' ? 76 : 'auto', borderRadius: 8, border: '1px solid rgba(148,163,184,0.22)', background: '#0c0f16', fontSize: 12.5, color: '#94a3b8' }}>
               {node.content.placeholder || node.content.options?.[0] || 'Champ'}
             </div>
           </div>
@@ -559,16 +572,111 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
       case 'notification':
       case 'tooltip':
         return node.content.text || '';
-      default:
-        return node.childrenIds.length > 0 ? (
-          node.childrenIds.map((cid) => <CanvasNode key={cid} nodeId={cid} breakpointId={breakpointId} />)
-        ) : (
-          !isRoot && (
-            <div style={{ fontSize: 10, color: 'rgba(148,163,184,0.45)', border: '1px dashed rgba(148,163,184,0.2)', borderRadius: 6, padding: '10px 12px', textAlign: 'center' }}>
-              {node.name} (vide — déposez un élément)
+      default: {
+        if (node.childrenIds.length > 0) {
+          return node.childrenIds.map((cid) => <CanvasNode key={cid} nodeId={cid} breakpointId={breakpointId} />);
+        }
+        if (isRoot) {
+          const rootRgb = mergedCanonical.backgroundColor ? hexToRgb(String(mergedCanonical.backgroundColor)) : null;
+          const isLightRoot = rootRgb ? relativeLuminance(rootRgb) > 0.55 : project.settings.themeMode === 'light';
+          const borderColor = isLightRoot ? 'rgba(99,102,241,0.35)' : 'rgba(129,140,248,0.38)';
+          const cardBg = isLightRoot ? 'rgba(99,102,241,0.04)' : 'rgba(15,23,42,0.55)';
+          const titleColor = isLightRoot ? '#0f172a' : '#f8fafc';
+          const mutedColor = isLightRoot ? '#475569' : '#94a3b8';
+          const btnBg = isLightRoot ? '#ffffff' : 'rgba(30,41,59,0.85)';
+          const btnBorder = isLightRoot ? 'rgba(15,23,42,0.14)' : 'rgba(148,163,184,0.24)';
+
+          const quickActions: Array<{ label: string; onClick: () => void; primary?: boolean }> = [
+            { label: '+ Section', onClick: () => setActiveLeftTool('sections'), primary: true },
+            { label: '+ Titre', onClick: () => addElement('heading', nodeId) },
+            { label: '+ Paragraphe', onClick: () => addElement('paragraph', nodeId) },
+            { label: '+ Conteneur', onClick: () => addElement('container', nodeId) },
+            { label: '+ Bouton', onClick: () => addElement('button', nodeId) },
+          ];
+
+          return (
+            <div
+              data-kadra-editor-only="true"
+              style={{
+                flex: 1,
+                width: '100%',
+                minHeight: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 40,
+                boxSizing: 'border-box',
+              }}
+            >
+              <div
+                style={{
+                  maxWidth: 520,
+                  width: '100%',
+                  border: `1.5px dashed ${borderColor}`,
+                  borderRadius: 18,
+                  padding: '36px 28px',
+                  textAlign: 'center',
+                  background: cardBg,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 12,
+                    background: 'rgba(99,102,241,0.14)',
+                    color: '#6366f1',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <LucideIcons.LayoutTemplate className="w-5 h-5" />
+                </div>
+                <div style={{ fontSize: 18, fontWeight: 700, color: titleColor }}>
+                  Page vierge prête à concevoir
+                </div>
+                <div style={{ fontSize: 13, lineHeight: 1.5, color: mutedColor, maxWidth: 400 }}>
+                  Cliquez ou glissez un élément depuis le panneau de gauche pour commencer à construire votre page.
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 8 }}>
+                  {quickActions.map((act) => (
+                    <button
+                      key={act.label}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        act.onClick();
+                      }}
+                      style={{
+                        padding: '8px 14px',
+                        borderRadius: 9,
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        border: act.primary ? '1px solid #6366f1' : `1px solid ${btnBorder}`,
+                        background: act.primary ? '#6366f1' : btnBg,
+                        color: act.primary ? '#ffffff' : titleColor,
+                      }}
+                    >
+                      {act.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
-          )
+          );
+        }
+        return (
+          <div style={{ fontSize: 10, color: 'rgba(148,163,184,0.45)', border: '1px dashed rgba(148,163,184,0.2)', borderRadius: 6, padding: '10px 12px', textAlign: 'center' }}>
+            {node.name} (vide — déposez un élément)
+          </div>
         );
+      }
     }
   };
 
@@ -598,9 +706,10 @@ export function CanvasNode({ nodeId, breakpointId }: { nodeId: string; breakpoin
       }}
       style={{
         ...cssStyles,
+        ...(isRoot ? { width: '100%', minHeight: '100%', flex: 1 } : {}),
         ...selectionChromeStyle,
         ...spacingOutline,
-        position: cssStyles.position || (isSelected && !isRoot ? 'relative' : 'relative'),
+        position: cssStyles.position || 'relative',
         cursor: node.locked ? 'not-allowed' : cssStyles.cursor || 'pointer',
       }}
     >

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Copy,
   FilePlus2,
@@ -39,11 +39,13 @@ export function NewProjectModal({
   onClose: () => void;
   initialMode?: CreationMode;
 }) {
-  const projects = useStudioStore((s) => s.projects.filter((p) => !p.trashed));
+  const allProjects = useStudioStore((s) => s.projects);
+  const projects = useMemo(() => allProjects.filter((p) => !p.trashed), [allProjects]);
   const createProject = useStudioStore((s) => s.createProject);
   const duplicateProject = useStudioStore((s) => s.duplicateProject);
   const openProject = useStudioStore((s) => s.openProject);
   const importBackupFile = useStudioStore((s) => s.importBackupFile);
+  const pushToast = useStudioStore((s) => s.pushToast);
 
   const [mode, setMode] = useState<CreationMode>(initialMode);
   const [name, setName] = useState('');
@@ -106,6 +108,8 @@ export function NewProjectModal({
           onClose();
         }
       }
+    } catch (err) {
+      pushToast('error', 'Impossible de créer le projet', (err as Error)?.message || 'Erreur inattendue.');
     } finally {
       setBusy(false);
     }

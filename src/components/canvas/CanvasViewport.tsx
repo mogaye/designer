@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Columns2,
   Hand,
@@ -43,16 +43,111 @@ export function CanvasViewport() {
   const setContextMenu = useStudioStore((s) => s.setContextMenu);
 
   const wellRef = useRef<HTMLDivElement>(null);
+  const spacerRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const [spaceDown, setSpaceDown] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
   const panStart = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
-  const [customWidth, setCustomWidth] = useState<string>('');
+  const [customWidthState, setCustomWidthState] = useState<{ projectId: string | undefined; value: string }>({
+    projectId: undefined,
+    value: '',
+  });
+  const customWidth = customWidthState.projectId === project?.id ? customWidthState.value : '';
+  const setCustomWidth = useCallback(
+    (value: string) => setCustomWidthState({ projectId: project?.id, value }),
+    [project?.id]
+  );
+  const [stageHeight, setStageHeight] = useState<number>(800);
 
   // Compilation CSS live des animations pour le canvas
   const liveAnimCss = useMemo(() => {
     if (!page) return '';
     return compilePageAnimationsCss(page.nodes, page.sequences);
   }, [page]);
+
+  const activeBp: Breakpoint | null = useMemo(() => {
+    if (!project) return null;
+    return project.settings.breakpoints.find((b) => b.id === activeBpId) || project.settings.breakpoints[0] || null;
+  }, [project, activeBpId]);
+
+  const frameWidth = useMemo(() => {
+    if (!activeBp) return 1280;
+    return customWidth && Number(customWidth) >= 240 ? Number(customWidth) : activeBp.width;
+  }, [activeBp, customWidth]);
+
+  const compareBps = useMemo(() => {
+    if (!project || !activeBp) return [];
+    return multiCompare
+      ? [
+          project.settings.breakpoints.find((b) => b.id === 'desktop-lg') || activeBp,
+          project.settings.breakpoints.find((b) => b.id === 'mobile') || activeBp,
+        ]
+      : [activeBp];
+  }, [project, activeBp, multiCompare]);
+
+  const getFrameDims = useCallback(
+    (bpItem: Breakpoint, frameIdx: number) => {
+      const customInitW =
+        frameIdx === 0 &&
+        !multiCompare &&
+        !customWidth &&
+        bpItem.isBase &&
+        project?.initialCanvas?.width &&
+        project.initialCanvas.width !== 'auto'
+          ? project.initialCanvas.width
+          : null;
+      const customInitH =
+        project?.initialCanvas?.height && project.initialCanvas.height !== 'auto'
+          ? project.initialCanvas.height
+          : bpItem.height;
+      const w = frameIdx === 0 && !multiCompare ? (customInitW ?? frameWidth) : bpItem.width;
+      return { w, h: customInitH };
+    },
+    [project, multiCompare, customWidth, frameWidth]
+  );
+
+  const totalUnscaledWidth = useMemo(() => {
+    if (compareBps.length === 0) return 1280;
+    const widths = compareBps.reduce((sum, bpItem, idx) => sum + getFrameDims(bpItem, idx).w, 0);
+    return widths + Math.max(0, compareBps.length - 1) * 32;
+  }, [compareBps, getFrameDims]);
+
+  const computeFitZoom = useCallback(() => {
+    const well = wellRef.current;
+    if (!well || totalUnscaledWidth <= 0) return 0.78;
+    const horizontalChrome = layout.showRulers ? 84 : 64;
+    const availableW = Math.max(240, well.clientWidth - horizontalChrome);
+    const raw = Math.min(1, Math.max(0.3, availableW / totalUnscaledWidth));
+    return Math.round(raw * 100) / 100;
+  }, [totalUnscaledWidth, layout.showRulers]);
+
+  const computeFitZoomRef = useRef(computeFitZoom);
+  useEffect(() => {
+    computeFitZoomRef.current = computeFitZoom;
+  }, [computeFitZoom]);
+
+  // Ajuste automatiquement le zoom à l'ouverture d'un projet ou au changement de breakpoint
+  useEffect(() => {
+    if (!project?.id) return;
+    const raf = window.requestAnimationFrame(() => {
+      setZoom(computeFitZoomRef.current());
+      setPan({ x: 0, y: 0 });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [project?.id, activeBpId, multiCompare, setZoom, setPan]);
+
+  // Mesure la hauteur réelle du contenu non zoomé pour éviter tout rognage du scroll
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.offsetHeight > 0) setStageHeight(el.offsetHeight);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [project?.id, page?.id, activeBpId, multiCompare, customWidth]);
 
   // Gestion espace pour pan temporaire
   useEffect(() => {
@@ -74,11 +169,7 @@ export function CanvasViewport() {
     };
   }, []);
 
-  if (!project || !page) return null;
-
-  const activeBp: Breakpoint =
-    project.settings.breakpoints.find((b) => b.id === activeBpId) || project.settings.breakpoints[0];
-  const frameWidth = customWidth && Number(customWidth) >= 240 ? Number(customWidth) : activeBp.width;
+  if (!project || !page || !activeBp) return null;
 
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || e.metaKey) {
@@ -106,7 +197,7 @@ export function CanvasViewport() {
       };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
-    } else if (e.target === wellRef.current) {
+    } else if (e.target === wellRef.current || e.target === spacerRef.current || e.target === stageRef.current) {
       selectNodes([]);
     }
   };
@@ -131,13 +222,6 @@ export function CanvasViewport() {
     .filter((f) => f.source === 'google')
     .map((f) => `family=${encodeURIComponent(f.family)}:wght@${f.weights.join(';')}`)
     .join('&');
-
-  const compareBps = multiCompare
-    ? [
-        project.settings.breakpoints.find((b) => b.id === 'desktop-lg') || activeBp,
-        project.settings.breakpoints.find((b) => b.id === 'mobile') || activeBp,
-      ]
-    : [activeBp];
 
   const renderRulerTicks = (len: number, vertical = false) => {
     const step = 100;
@@ -310,7 +394,7 @@ export function CanvasViewport() {
           </button>
           <button
             type="button"
-            onClick={() => { setZoom(0.78); setPan({ x: 0, y: 0 }); }}
+            onClick={() => { setZoom(computeFitZoom()); setPan({ x: 0, y: 0 }); }}
             className="w-6 h-6 rounded flex items-center justify-center hover:bg-[var(--k-bg-hover)] cursor-pointer"
             title="Recentrer le canvas"
           >
@@ -319,96 +403,120 @@ export function CanvasViewport() {
         </div>
       </div>
 
-      {/* Espace central scrollable / zoomable */}
-      <div
-        ref={wellRef}
-        onWheel={handleWheel}
-        onMouseDown={handleWellMouseDown}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={handleDropElement}
-        className="flex-1 min-h-0 overflow-auto k-canvas-well-bg relative flex items-start justify-center p-10"
-        style={{ cursor: isPanning ? 'grabbing' : canvasTool === 'pan' || spaceDown ? 'grab' : vectorTool !== 'none' ? 'crosshair' : 'default' }}
-      >
-        {/* Règles */}
+      {/* Espace central scrollable / zoomable avec règles fixes */}
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden k-canvas-well-bg">
         {layout.showRulers && (
           <>
-            <div className="absolute top-0 left-5 right-0 h-4 border-b pointer-events-none z-10 overflow-hidden" style={{ background: 'var(--k-bg-panel)', borderColor: 'var(--k-border)' }}>
-              {renderRulerTicks(frameWidth)}
+            <div
+              className="absolute top-0 left-0 w-5 h-4 border-r border-b pointer-events-none z-20"
+              style={{ background: 'var(--k-bg-panel)', borderColor: 'var(--k-border)' }}
+            />
+            <div
+              className="absolute top-0 left-5 right-0 h-4 border-b pointer-events-none z-20 overflow-hidden"
+              style={{ background: 'var(--k-bg-panel)', borderColor: 'var(--k-border)' }}
+            >
+              {renderRulerTicks(Math.max(frameWidth, 1600))}
             </div>
-            <div className="absolute top-4 left-0 bottom-0 w-5 border-r pointer-events-none z-10 overflow-hidden" style={{ background: 'var(--k-bg-panel)', borderColor: 'var(--k-border)' }}>
-              {renderRulerTicks(2200, true)}
+            <div
+              className="absolute top-4 left-0 bottom-0 w-5 border-r pointer-events-none z-20 overflow-hidden"
+              style={{ background: 'var(--k-bg-panel)', borderColor: 'var(--k-border)' }}
+            >
+              {renderRulerTicks(Math.max(stageHeight, 2200), true)}
             </div>
           </>
         )}
 
         <div
-          className="flex items-start gap-8 transition-transform duration-75"
+          ref={wellRef}
+          onWheel={handleWheel}
+          onMouseDown={handleWellMouseDown}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={handleDropElement}
+          className="flex-1 min-h-0 overflow-auto relative"
           style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-            transformOrigin: 'top center',
-            marginTop: layout.showRulers ? 12 : 0,
+            paddingTop: layout.showRulers ? 36 : 28,
+            paddingLeft: layout.showRulers ? 44 : 28,
+            paddingRight: 28,
+            paddingBottom: 48,
+            cursor: isPanning ? 'grabbing' : canvasTool === 'pan' || spaceDown ? 'grab' : vectorTool !== 'none' ? 'crosshair' : 'default',
           }}
         >
-          {compareBps.map((bpItem, frameIdx) => {
-            const customInitW =
-              frameIdx === 0 && !multiCompare && !customWidth && project.initialCanvas?.width && project.initialCanvas.width !== 'auto'
-                ? project.initialCanvas.width
-                : null;
-            const customInitH =
-              project.initialCanvas?.height && project.initialCanvas.height !== 'auto'
-                ? project.initialCanvas.height
-                : bpItem.height;
-            const w = frameIdx === 0 && !multiCompare ? (customInitW ?? frameWidth) : bpItem.width;
-            const rootBg = page.nodes[page.rootNodeId]?.styles?.backgroundColor || '#090b12';
-            return (
-              <div key={bpItem.id} className="flex flex-col items-center gap-1.5 shrink-0">
-                <div className="w-full flex items-center justify-between text-[11px] font-mono-num px-1" style={{ color: 'var(--k-text-muted)' }}>
-                  <span>{page.name} — {bpItem.name}</span>
-                  <span>{w}px</span>
-                </div>
-                <div
-                  className="relative shadow-2xl rounded-sm overflow-visible"
-                  style={{
-                    width: w,
-                    minHeight: customInitH,
-                    background: rootBg,
-                    outline: '1px solid rgba(148,163,184,0.22)',
-                  }}
-                >
-                  {/* Grille de fond */}
-                  {layout.showGrid && (
+          <div
+            ref={spacerRef}
+            style={{
+              width: totalUnscaledWidth * zoom,
+              height: Math.max(stageHeight * zoom, 1),
+              margin: '0 auto',
+              position: 'relative',
+              flexShrink: 0,
+            }}
+          >
+            <div
+              ref={stageRef}
+              className="flex items-start gap-8 transition-transform duration-75"
+              style={{
+                width: totalUnscaledWidth,
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                transformOrigin: 'top left',
+              }}
+            >
+              {compareBps.map((bpItem, frameIdx) => {
+                const { w, h: customInitH } = getFrameDims(bpItem, frameIdx);
+                const rootBg = page.nodes[page.rootNodeId]?.styles?.backgroundColor || '#090b12';
+                return (
+                  <div key={bpItem.id} className="flex flex-col items-center gap-1.5 shrink-0">
+                    <div className="w-full flex items-center justify-between text-[11px] font-mono-num px-1" style={{ color: 'var(--k-text-muted)' }}>
+                      <span>{page.name} — {bpItem.name}</span>
+                      <span>{w}px</span>
+                    </div>
                     <div
-                      className="absolute inset-0 pointer-events-none z-30"
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={handleDropElement}
+                      className="relative rounded-sm overflow-visible flex flex-col"
                       style={{
-                        backgroundImage: `linear-gradient(to right, rgba(99,102,241,0.16) 1px, transparent 1px), linear-gradient(to bottom, rgba(99,102,241,0.16) 1px, transparent 1px)`,
-                        backgroundSize: `${layout.gridSize}px ${layout.gridSize}px`,
+                        width: w,
+                        minHeight: customInitH,
+                        background: rootBg,
+                        outline: '1px solid rgba(148,163,184,0.35)',
+                        boxShadow: '0 24px 70px rgba(0,0,0,0.48), 0 0 0 1px rgba(255,255,255,0.06)',
                       }}
-                    />
-                  )}
+                    >
+                      {/* Grille de fond */}
+                      {layout.showGrid && (
+                        <div
+                          className="absolute inset-0 pointer-events-none z-30"
+                          style={{
+                            backgroundImage: `linear-gradient(to right, rgba(99,102,241,0.16) 1px, transparent 1px), linear-gradient(to bottom, rgba(99,102,241,0.16) 1px, transparent 1px)`,
+                            backgroundSize: `${layout.gridSize}px ${layout.gridSize}px`,
+                          }}
+                        />
+                      )}
 
-                  {/* Guides personnalisés */}
-                  {layout.showGuides &&
-                    layout.customGuides.x.map((gx, i) => (
-                      <div
-                        key={`gx-${i}`}
-                        className="absolute top-0 bottom-0 w-px pointer-events-none z-40"
-                        style={{ left: gx, background: 'rgba(34,211,238,0.65)' }}
+                      {/* Guides personnalisés */}
+                      {layout.showGuides &&
+                        layout.customGuides.x.map((gx, i) => (
+                          <div
+                            key={`gx-${i}`}
+                            className="absolute top-0 bottom-0 w-px pointer-events-none z-40"
+                            style={{ left: gx, background: 'rgba(34,211,238,0.65)' }}
+                          />
+                        ))}
+
+                      {/* Arbre DOM réel de la page */}
+                      <CanvasNode
+                        key={`${page.rootNodeId}-${previewAnimNonce}`}
+                        nodeId={page.rootNodeId}
+                        breakpointId={bpItem.id}
                       />
-                    ))}
 
-                  {/* Arbre DOM réel de la page */}
-                  <CanvasNode
-                    key={`${page.rootNodeId}-${previewAnimNonce}`}
-                    nodeId={page.rootNodeId}
-                    breakpointId={bpItem.id}
-                  />
-
-                  {/* Calque de dessin vectoriel */}
-                  {frameIdx === 0 && vectorTool !== 'none' && <VectorDrawLayer width={w} height={Math.max(bpItem.height, 900)} />}
-                </div>
-              </div>
-            );
-          })}
+                      {/* Calque de dessin vectoriel */}
+                      {frameIdx === 0 && vectorTool !== 'none' && <VectorDrawLayer width={w} height={Math.max(customInitH, 900)} />}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
       </div>
 

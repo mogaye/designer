@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { createNode } from '../core/elementFactory';
-import { type CreateProjectOptions } from '../core/projectTemplates';
+import { createStarterProject, type CreateProjectOptions } from '../core/projectTemplates';
 import { SECTION_TEMPLATES } from '../core/sectionTemplates';
 import {
   DEFAULT_USER_PROFILE,
@@ -8,7 +8,7 @@ import {
   loadPref,
   savePref,
 } from '../core/storage';
-import { cloneSubtreeWithNewIds, collectSubtreeIds, deepClone, isDescendant, slugify, uid } from '../core/utils';
+import { cloneSubtreeWithNewIds, collectSubtreeIds, deepClone, hexToRgb, isDescendant, relativeLuminance, slugify, uid } from '../core/utils';
 import { backupService, computeProjectChecksum } from '../services/backupService';
 import { projectService } from '../services/projectService';
 import type {
@@ -493,7 +493,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
         typeof templateOrOpts === 'string'
           ? { template: templateOrOpts === 'blank' ? 'blank-project' : templateOrOpts, name }
           : templateOrOpts;
-      const proj = await projectService.createProject(opts);
+      let proj: StudioProject;
+      let persisted = true;
+      try {
+        proj = await projectService.createProject(opts);
+      } catch (err) {
+        console.warn('Persistance locale indisponible lors de la création, mode mémoire actif:', err);
+        proj = createStarterProject(opts);
+        persisted = false;
+      }
       const checksum = computeProjectChecksum(proj);
       const pg = getActivePage(proj);
       set((s) => ({
@@ -501,21 +509,43 @@ export const useStudioStore = create<StudioState>((set, get) => {
         project: deepClone(proj),
         appView: 'studio',
         mode: 'design',
+        activeBreakpointId: proj.settings.breakpoints.find((b) => b.isBase)?.id || proj.settings.breakpoints[0]?.id || 'desktop-lg',
+        activeStateId: 'normal',
+        activeLeftTool: 'add',
+        layout: { ...s.layout, leftVisible: true },
         selectedNodeIds: [],
+        hoveredNodeId: null,
+        editingTextNodeId: null,
+        contextMenu: null,
+        canvasTool: 'select',
+        vectorTool: 'none',
+        multiCanvasCompare: false,
+        pan: { x: 0, y: 0 },
         history: [makeHistoryEntry(proj, 'Création du projet')],
         historyIndex: 0,
         activeSequenceId: pg?.sequences[0]?.id || null,
-        saveStatus: 'saved',
-        saveError: null,
+        timelineTimeMs: 0,
+        timelinePlaying: false,
+        saveStatus: persisted ? 'saved' : 'dirty',
+        saveError: persisted ? null : 'Stockage local indisponible (mode mémoire)',
         lastSavedAt: proj.lastSavedAt || Date.now(),
-        lastSavedChecksum: checksum,
+        lastSavedChecksum: persisted ? checksum : null,
       }));
       void get().refreshStorageQuota();
-      get().pushToast('success', `Projet « ${proj.name} » créé`);
+      if (persisted) {
+        get().pushToast('success', `Projet « ${proj.name} » créé`);
+      } else {
+        get().pushToast('warning', `Projet « ${proj.name} » ouvert en mémoire`, 'Le stockage local du navigateur est indisponible.');
+      }
     },
     openProject: async (id) => {
       await get().flushPendingSave();
-      const fromDb = await projectService.getProject(id);
+      let fromDb: StudioProject | undefined;
+      try {
+        fromDb = await projectService.getProject(id);
+      } catch {
+        fromDb = undefined;
+      }
       const found = fromDb || get().projects.find((p) => p.id === id);
       if (!found) {
         get().pushToast('error', 'Projet introuvable');
@@ -533,7 +563,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
         project: isolated,
         appView: 'studio',
         mode: 'design',
+        activeBreakpointId: isolated.settings.breakpoints.find((b) => b.isBase)?.id || isolated.settings.breakpoints[0]?.id || 'desktop-lg',
+        activeStateId: 'normal',
         selectedNodeIds: [],
+        hoveredNodeId: null,
+        editingTextNodeId: null,
+        contextMenu: null,
+        canvasTool: 'select',
+        vectorTool: 'none',
+        multiCanvasCompare: false,
+        pan: { x: 0, y: 0 },
         history: [makeHistoryEntry(isolated, 'Ouverture du projet')],
         historyIndex: 0,
         activeSequenceId: pg?.sequences[0]?.id || null,
@@ -851,10 +890,30 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
     addPage: (name, opts) => {
       commitProject((d) => {
+        const isLight =
+          d.settings.themeMode === 'light' ||
+          (() => {
+            const rgb = hexToRgb(d.initialCanvas?.backgroundColor || '');
+            return rgb ? relativeLuminance(rgb) > 0.55 : false;
+          })();
         const root = createNode('main', null, {
           id: uid('root'),
           name: 'Page (Body)',
-          styles: { width: '100%', minHeight: '100vh', backgroundColor: '#090b12', color: '#f8fafc', display: 'flex', flexDirection: 'column', paddingTop: '0px', paddingBottom: '0px', paddingLeft: '0px', paddingRight: '0px', borderWidth: '0px', borderRadius: '0px' },
+          styles: {
+            width: '100%',
+            minHeight: '100vh',
+            backgroundColor: isLight ? d.initialCanvas?.backgroundColor || '#ffffff' : '#090b12',
+            color: isLight ? '#0f172a' : '#f8fafc',
+            display: 'flex',
+            flexDirection: 'column',
+            paddingTop: '0px',
+            paddingBottom: '0px',
+            paddingLeft: '0px',
+            paddingRight: '0px',
+            borderWidth: '0px',
+            borderRadius: '0px',
+            position: 'relative',
+          },
         });
         const pg: StudioPage = {
           id: uid('pg'),
@@ -960,6 +1019,66 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
 
       const node = createNode(type, targetParentId, overrides);
+
+      // Adapte automatiquement les couleurs par défaut sur une page claire/blanche
+      // afin qu'un titre, texte ou bloc ajouté sur une feuille blanche reste parfaitement visible.
+      if (!overrides?.styles?.color && !overrides?.styles?.backgroundColor) {
+        const rootBg = pg.nodes[pg.rootNodeId]?.styles?.backgroundColor;
+        const rgb = rootBg ? hexToRgb(String(rootBg)) : null;
+        const isLightCanvas = rgb ? relativeLuminance(rgb) > 0.55 : cur.settings.themeMode === 'light';
+        if (isLightCanvas) {
+          const lightDarkText: Partial<Record<ElementType, string>> = {
+            heading: '#0f172a',
+            paragraph: '#475569',
+            text: '#1e293b',
+            richtext: '#334155',
+            blockquote: '#1e293b',
+            'unordered-list': '#334155',
+            'ordered-list': '#334155',
+            price: '#0f172a',
+            counter: '#0f172a',
+            countdown: '#0f172a',
+            hamburger: '#0f172a',
+            'back-to-top': '#0f172a',
+            checkbox: '#334155',
+            radio: '#334155',
+            reviews: '#1e293b',
+            notification: '#0369a1',
+            badge: '#4338ca',
+            tag: '#4338ca',
+            audio: '#0f172a',
+            header: '#0f172a',
+            footer: '#334155',
+            link: '#4f46e5',
+          };
+          if (lightDarkText[type] && !overrides?.styles?.color) {
+            node.styles.color = lightDarkText[type];
+          }
+          if (['div', 'wrapper', 'article', 'aside', 'main', 'figure', 'counter', 'reviews', 'audio'].includes(type)) {
+            node.styles.backgroundColor = '#f8fafc';
+            node.styles.borderColor = '#cbd5e1';
+          }
+          if (type === 'header') {
+            node.styles.backgroundColor = 'rgba(255,255,255,0.92)';
+            node.styles.borderColor = '#e2e8f0';
+          }
+          if (type === 'footer' || type === 'divider') {
+            node.styles.borderColor = '#e2e8f0';
+            if (type === 'divider') node.styles.backgroundColor = '#cbd5e1';
+          }
+          if (type === 'back-to-top') {
+            node.styles.backgroundColor = '#f1f5f9';
+            node.styles.borderColor = '#cbd5e1';
+          }
+          if (type === 'hamburger') {
+            node.styles.borderColor = '#cbd5e1';
+          }
+          if (type === 'table') {
+            node.styles.borderColor = '#cbd5e1';
+          }
+        }
+      }
+
       commitProject((d) => {
         const page = getActivePage(d)!;
         page.nodes[node.id] = node;
