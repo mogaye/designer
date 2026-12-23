@@ -1,5 +1,5 @@
 import { openDB, type IDBPDatabase } from 'idb';
-import type { StudioProject, WorkspaceLayout } from '../types/studio';
+import type { StudioProject, UserProfile, WorkspaceLayout } from '../types/studio';
 
 const DB_NAME = 'kadra_studio_db';
 const DB_VERSION = 1;
@@ -24,6 +24,21 @@ function getDb(): Promise<IDBPDatabase> {
   return dbPromise;
 }
 
+/**
+ * Réinitialise la connexion cachée (utile pour simuler fermeture/réouverture dans les tests).
+ */
+export async function resetDbConnection(): Promise<void> {
+  if (dbPromise) {
+    try {
+      const db = await dbPromise;
+      db.close();
+    } catch {
+      // ignore
+    }
+    dbPromise = null;
+  }
+}
+
 export async function loadAllProjects(): Promise<StudioProject[]> {
   try {
     const db = await getDb();
@@ -35,10 +50,23 @@ export async function loadAllProjects(): Promise<StudioProject[]> {
   }
 }
 
+export async function loadProjectById(id: string): Promise<StudioProject | undefined> {
+  const db = await getDb();
+  return (await db.get(STORE_PROJECTS, id)) as StudioProject | undefined;
+}
+
+/**
+ * Sauvegarde stricte : lève une erreur si IndexedDB échoue afin de ne jamais afficher
+ * « Sauvegardé » à tort.
+ */
+export async function saveProjectToDbStrict(project: StudioProject): Promise<void> {
+  const db = await getDb();
+  await db.put(STORE_PROJECTS, project);
+}
+
 export async function saveProjectToDb(project: StudioProject): Promise<void> {
   try {
-    const db = await getDb();
-    await db.put(STORE_PROJECTS, project);
+    await saveProjectToDbStrict(project);
   } catch (err) {
     console.warn('Échec sauvegarde IndexedDB:', err);
   }
@@ -70,6 +98,17 @@ export async function loadPref<T>(key: string): Promise<T | undefined> {
     return undefined;
   }
 }
+
+export const DEFAULT_USER_PROFILE: UserProfile = {
+  id: 'usr_local',
+  name: 'Créateur Studio',
+  email: 'studio@local.fr',
+  role: 'Designer Web',
+  avatarColor: 'linear-gradient(135deg, #6366f1 0%, #22d3ee 100%)',
+  autoSaveDelayMs: 900,
+  serverSyncEnabled: false,
+  serverEndpoint: '',
+};
 
 export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayout = {
   leftWidth: 280,

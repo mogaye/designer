@@ -28,6 +28,20 @@ export function App() {
     void init();
   }, [init]);
 
+  // Protection contre la fermeture accidentelle si des modifications sont en attente
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const st = useStudioStore.getState();
+      if (st.saveStatus === 'dirty' || st.saveStatus === 'saving') {
+        void st.flushPendingSave();
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
   // Raccourcis clavier professionnels globaux
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

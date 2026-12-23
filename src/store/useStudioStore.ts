@@ -1,16 +1,16 @@
 import { create } from 'zustand';
 import { createNode } from '../core/elementFactory';
-import { createStarterProject } from '../core/projectTemplates';
+import { type CreateProjectOptions } from '../core/projectTemplates';
 import { SECTION_TEMPLATES } from '../core/sectionTemplates';
 import {
+  DEFAULT_USER_PROFILE,
   DEFAULT_WORKSPACE_LAYOUT,
-  deleteProjectFromDb,
-  loadAllProjects,
   loadPref,
   savePref,
-  saveProjectToDb,
 } from '../core/storage';
 import { cloneSubtreeWithNewIds, collectSubtreeIds, deepClone, isDescendant, slugify, uid } from '../core/utils';
+import { backupService, computeProjectChecksum } from '../services/backupService';
+import { projectService } from '../services/projectService';
 import type {
   AnimationSequence,
   AnimatableProperty,
@@ -27,7 +27,9 @@ import type {
   MediaAsset,
   NodeAnimation,
   ProjectSettings,
+  ProjectType,
   ProjectVariable,
+  SaveStatus,
   StudioComponent,
   StudioMode,
   StudioNode,
@@ -37,6 +39,7 @@ import type {
   ThemeMode,
   TimelineKeyframe,
   ToastMessage,
+  UserProfile,
   WorkspaceLayout,
 } from '../types/studio';
 
@@ -57,10 +60,15 @@ interface StudioState {
   activeModal: null | 'export' | 'settings' | 'publish' | 'image-editor';
   editingAssetId: string | null;
 
-  // Projects
+  // Projects & Profile
   projects: StudioProject[];
   project: StudioProject | null;
-  saveStatus: 'saved' | 'saving' | 'dirty';
+  saveStatus: SaveStatus;
+  saveError: string | null;
+  lastSavedAt: number | null;
+  lastSavedChecksum: string | null;
+  userProfile: UserProfile;
+  storageQuota: { usage: number; quota: number } | null;
 
   // Selection & Canvas
   selectedNodeIds: string[];
@@ -117,18 +125,31 @@ interface StudioState {
   pushToast: (type: ToastMessage['type'], title: string, description?: string) => void;
   dismissToast: (id: string) => void;
 
-  // Project CRUD
-  createProject: (template: 'demo' | 'saas' | 'portfolio' | 'ecommerce' | 'blank', name?: string) => Promise<void>;
-  openProject: (id: string) => void;
+  // Project CRUD & Versions
+  createProject: (templateOrOpts: ProjectType | 'blank' | CreateProjectOptions, name?: string) => Promise<void>;
+  openProject: (id: string) => Promise<void>;
+  returnToHub: () => Promise<void>;
+  updateUserProfile: (patch: Partial<UserProfile>) => void;
+  refreshStorageQuota: () => Promise<void>;
   renameProject: (id: string, name: string) => void;
-  duplicateProject: (id: string) => Promise<void>;
+  updateProjectMetadata: (id: string, patch: Partial<Pick<StudioProject, 'name' | 'description' | 'folder' | 'thumbnailColor'>>) => Promise<void>;
+  duplicateProject: (id: string, opts?: { name?: string; folder?: string }) => Promise<StudioProject | null>;
+  trashProject: (id: string) => Promise<void>;
+  restoreTrashedProject: (id: string) => Promise<void>;
   deleteProject: (id: string) => Promise<void>;
-  toggleFavoriteProject: (id: string) => void;
-  toggleArchiveProject: (id: string) => void;
+  toggleFavoriteProject: (id: string) => Promise<void>;
+  toggleArchiveProject: (id: string) => Promise<void>;
+  purgeUnusedAssetsInProject: (id: string) => Promise<number>;
   importProjectJson: (rawJson: string) => Promise<boolean>;
+  importBackupFile: (file: File | Blob, fileName: string) => Promise<boolean>;
   createSnapshot: (label: string) => void;
+  createSnapshotForProject: (projectId: string, label: string) => Promise<void>;
   restoreSnapshot: (snapshotId: string) => void;
-  forceSave: () => Promise<void>;
+  restoreSnapshotForProject: (projectId: string, snapshotId: string) => Promise<boolean>;
+  duplicateSnapshotAsProject: (projectId: string, snapshotId: string) => Promise<StudioProject | null>;
+  syncProjectNow: (projectId: string) => Promise<void>;
+  forceSave: () => Promise<boolean>;
+  flushPendingSave: () => Promise<boolean>;
 
   // History
   undo: () => void;
@@ -247,19 +268,49 @@ function makeHistoryEntry(project: StudioProject, label: string): HistoryEntry {
 }
 
 export const useStudioStore = create<StudioState>((set, get) => {
-  const scheduleSave = (project: StudioProject) => {
-    set({ saveStatus: 'dirty' });
-    if (autosaveTimer) window.clearTimeout(autosaveTimer);
-    autosaveTimer = window.setTimeout(async () => {
-      set({ saveStatus: 'saving' });
-      await saveProjectToDb(project);
-      set((s) => ({
+  const persistConfirmed = async (project: StudioProject, force = false): Promise<boolean> => {
+    const prevChecksum = force ? undefined : get().lastSavedChecksum || undefined;
+    set({ saveStatus: 'saving', saveError: null });
+    const res = await backupService.saveProjectConfirmed(project, { force, previousChecksum: prevChecksum });
+    if (!res.ok) {
+      set({ saveStatus: 'error', saveError: res.error || 'Échec sauvegarde' });
+      return false;
+    }
+    const savedAt = res.savedAt || Date.now();
+    const checksum = res.checksum || computeProjectChecksum(project);
+    set((s) => {
+      const updatedProj = s.project?.id === project.id ? { ...s.project, lastSavedAt: savedAt, checksum } : s.project;
+      const inList = s.projects.some((p) => p.id === project.id);
+      const persistedCopy: StudioProject = { ...deepClone(project), lastSavedAt: savedAt, checksum };
+      return {
+        project: updatedProj,
         saveStatus: 'saved',
-        projects: s.projects.some((p) => p.id === project.id)
-          ? s.projects.map((p) => (p.id === project.id ? project : p))
-          : [project, ...s.projects],
-      }));
-    }, 600);
+        saveError: null,
+        lastSavedAt: savedAt,
+        lastSavedChecksum: checksum,
+        projects: inList
+          ? s.projects.map((p) => (p.id === project.id ? persistedCopy : p))
+          : [persistedCopy, ...s.projects],
+      };
+    });
+    return true;
+  };
+
+  const scheduleSave = (project: StudioProject) => {
+    const nextChecksum = computeProjectChecksum(project);
+    if (nextChecksum === get().lastSavedChecksum && get().saveStatus === 'saved') {
+      return;
+    }
+    set({ saveStatus: 'dirty', saveError: null });
+    if (autosaveTimer) window.clearTimeout(autosaveTimer);
+    const delay = get().userProfile.autoSaveDelayMs || 900;
+    autosaveTimer = window.setTimeout(() => {
+      autosaveTimer = null;
+      const latest = get().project;
+      if (latest && latest.id === project.id) {
+        void persistConfirmed(latest);
+      }
+    }, delay);
   };
 
   const commitProject = (updater: (draft: StudioProject) => void, label: string, skipHistory = false) => {
@@ -288,7 +339,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
   return {
     initialized: false,
-    appView: 'studio',
+    appView: 'hub',
     mode: 'design',
     theme: 'dark',
     activeLeftTool: 'add',
@@ -300,6 +351,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     projects: [],
     project: null,
     saveStatus: 'saved',
+    saveError: null,
+    lastSavedAt: null,
+    lastSavedChecksum: null,
+    userProfile: DEFAULT_USER_PROFILE,
+    storageQuota: null,
 
     selectedNodeIds: [],
     hoveredNodeId: null,
@@ -333,29 +389,30 @@ export const useStudioStore = create<StudioState>((set, get) => {
     init: async () => {
       if (get().initialized) return;
       const savedTheme = (await loadPref<ThemeMode>('theme')) || 'dark';
-      document.documentElement.setAttribute('data-theme', savedTheme);
+      if (typeof document !== 'undefined') {
+        document.documentElement.setAttribute('data-theme', savedTheme);
+      }
       const savedLayout = (await loadPref<WorkspaceLayout>('layout')) || DEFAULT_WORKSPACE_LAYOUT;
-      let projects = await loadAllProjects();
+      const savedProfile = (await loadPref<UserProfile>('user_profile')) || DEFAULT_USER_PROFILE;
+      let projects = await projectService.listProjects();
 
       if (projects.length === 0) {
-        const demo = createStarterProject('demo');
-        await saveProjectToDb(demo);
+        const demo = await projectService.createProject({ template: 'demo' });
         projects = [demo];
       }
 
-      const active = projects[0];
-      const page = getActivePage(active);
       set({
         initialized: true,
         theme: savedTheme,
         layout: { ...DEFAULT_WORKSPACE_LAYOUT, ...savedLayout },
+        userProfile: { ...DEFAULT_USER_PROFILE, ...savedProfile },
         projects,
-        project: active,
-        appView: 'studio',
-        history: [makeHistoryEntry(active, 'Ouverture du projet')],
-        historyIndex: 0,
-        activeSequenceId: page?.sequences[0]?.id || null,
+        project: null,
+        appView: 'hub', // Ouvre toujours d'abord l'Espace Projets indépendant
+        history: [],
+        historyIndex: -1,
       });
+      void get().refreshStorageQuota();
     },
 
     setAppView: (appView) => set({ appView, timelinePlaying: false }),
@@ -368,7 +425,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
     toggleTheme: () => {
       const next: ThemeMode = get().theme === 'dark' ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
+      if (typeof document !== 'undefined') {
+        document.documentElement.setAttribute('data-theme', next);
+      }
       void savePref('theme', next);
       set({ theme: next });
     },
@@ -413,14 +472,33 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
     dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
-    // === PROJETS ===
-    createProject: async (template, name) => {
-      const proj = createStarterProject(template, name);
-      await saveProjectToDb(proj);
+    // === PROJETS & SAUVEGARDE ===
+    updateUserProfile: (patch) => {
+      const next = { ...get().userProfile, ...patch };
+      set({ userProfile: next });
+      void savePref('user_profile', next);
+    },
+    refreshStorageQuota: async () => {
+      if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+        try {
+          const est = await navigator.storage.estimate();
+          set({ storageQuota: { usage: est.usage || 0, quota: est.quota || 0 } });
+        } catch {
+          // ignore
+        }
+      }
+    },
+    createProject: async (templateOrOpts, name) => {
+      const opts: CreateProjectOptions =
+        typeof templateOrOpts === 'string'
+          ? { template: templateOrOpts === 'blank' ? 'blank-project' : templateOrOpts, name }
+          : templateOrOpts;
+      const proj = await projectService.createProject(opts);
+      const checksum = computeProjectChecksum(proj);
       const pg = getActivePage(proj);
       set((s) => ({
         projects: [proj, ...s.projects],
-        project: proj,
+        project: deepClone(proj),
         appView: 'studio',
         mode: 'design',
         selectedNodeIds: [],
@@ -428,137 +506,285 @@ export const useStudioStore = create<StudioState>((set, get) => {
         historyIndex: 0,
         activeSequenceId: pg?.sequences[0]?.id || null,
         saveStatus: 'saved',
+        saveError: null,
+        lastSavedAt: proj.lastSavedAt || Date.now(),
+        lastSavedChecksum: checksum,
       }));
+      void get().refreshStorageQuota();
       get().pushToast('success', `Projet « ${proj.name} » créé`);
     },
-    openProject: (id) => {
-      const found = get().projects.find((p) => p.id === id);
-      if (!found) return;
-      const pg = getActivePage(found);
+    openProject: async (id) => {
+      await get().flushPendingSave();
+      const fromDb = await projectService.getProject(id);
+      const found = fromDb || get().projects.find((p) => p.id === id);
+      if (!found) {
+        get().pushToast('error', 'Projet introuvable');
+        return;
+      }
+      const integrity = projectService.validateIntegrity(found);
+      if (!integrity.valid) {
+        get().pushToast('error', 'Projet corrompu', integrity.errors.join(' '));
+        return;
+      }
+      const isolated = deepClone(found);
+      const pg = getActivePage(isolated);
+      const checksum = computeProjectChecksum(isolated);
       set({
-        project: deepClone(found),
+        project: isolated,
         appView: 'studio',
         mode: 'design',
         selectedNodeIds: [],
-        history: [makeHistoryEntry(found, 'Ouverture du projet')],
+        history: [makeHistoryEntry(isolated, 'Ouverture du projet')],
         historyIndex: 0,
         activeSequenceId: pg?.sequences[0]?.id || null,
         timelineTimeMs: 0,
         timelinePlaying: false,
+        saveStatus: 'saved',
+        saveError: null,
+        lastSavedAt: isolated.lastSavedAt || isolated.updatedAt,
+        lastSavedChecksum: checksum,
       });
+    },
+    returnToHub: async () => {
+      const ok = await get().flushPendingSave();
+      if (!ok) {
+        get().pushToast('warning', 'Attention : une sauvegarde locale a rencontré un problème');
+      }
+      const freshList = await projectService.listProjects();
+      set({
+        projects: freshList,
+        appView: 'hub',
+        timelinePlaying: false,
+        editingTextNodeId: null,
+        contextMenu: null,
+      });
+      void get().refreshStorageQuota();
     },
     renameProject: (id, name) => {
       const clean = name.trim() || 'Projet sans titre';
-      set((s) => ({
-        projects: s.projects.map((p) => (p.id === id ? { ...p, name: clean, updatedAt: Date.now() } : p)),
-      }));
       if (get().project?.id === id) {
         commitProject((d) => { d.name = clean; }, 'Renommer projet', true);
       } else {
         const target = get().projects.find((p) => p.id === id);
-        if (target) void saveProjectToDb(target);
+        if (target) {
+          void projectService.updateProjectMetadata(target, { name: clean }).then((updated) => {
+            set((s) => ({ projects: s.projects.map((p) => (p.id === id ? updated : p)) }));
+          });
+        }
       }
     },
-    duplicateProject: async (id) => {
-      const orig = get().projects.find((p) => p.id === id);
-      if (!orig) return;
-      const copy = deepClone(orig);
-      copy.id = uid('proj');
-      copy.name = `${orig.name} (copie)`;
-      copy.createdAt = Date.now();
-      copy.updatedAt = Date.now();
-      await saveProjectToDb(copy);
+    updateProjectMetadata: async (id, patch) => {
+      if (get().project?.id === id) {
+        commitProject((d) => { Object.assign(d, patch); }, 'Modifier infos projet', true);
+        await get().flushPendingSave();
+        return;
+      }
+      const target = get().projects.find((p) => p.id === id);
+      if (!target) return;
+      const updated = await projectService.updateProjectMetadata(target, patch);
+      set((s) => ({ projects: s.projects.map((p) => (p.id === id ? updated : p)) }));
+      get().pushToast('success', 'Informations du projet mises à jour');
+    },
+    duplicateProject: async (id, opts) => {
+      const orig = get().project?.id === id ? get().project! : get().projects.find((p) => p.id === id);
+      if (!orig) return null;
+      const copy = await projectService.cloneProject(orig, opts);
       set((s) => ({ projects: [copy, ...s.projects] }));
-      get().pushToast('success', 'Projet dupliqué');
+      void get().refreshStorageQuota();
+      get().pushToast('success', `Projet dupliqué : ${copy.name}`);
+      return copy;
+    },
+    trashProject: async (id) => {
+      const target = get().projects.find((p) => p.id === id);
+      if (!target) return;
+      const updated = await projectService.moveToTrash(target);
+      set((s) => ({
+        projects: s.projects.map((p) => (p.id === id ? updated : p)),
+        project: s.project?.id === id ? null : s.project,
+        appView: s.project?.id === id ? 'hub' : s.appView,
+      }));
+      get().pushToast('info', 'Projet déplacé dans la corbeille');
+    },
+    restoreTrashedProject: async (id) => {
+      const target = get().projects.find((p) => p.id === id);
+      if (!target) return;
+      const updated = await projectService.restoreFromTrash(target);
+      set((s) => ({ projects: s.projects.map((p) => (p.id === id ? updated : p)) }));
+      get().pushToast('success', `Projet « ${updated.name} » restauré`);
     },
     deleteProject: async (id) => {
-      await deleteProjectFromDb(id);
+      await projectService.permanentlyDelete(id);
       set((s) => {
         const remaining = s.projects.filter((p) => p.id !== id);
         const needSwitch = s.project?.id === id;
         return {
           projects: remaining,
-          project: needSwitch ? (remaining[0] || null) : s.project,
-          appView: needSwitch && remaining.length === 0 ? 'hub' : s.appView,
+          project: needSwitch ? null : s.project,
+          appView: needSwitch ? 'hub' : s.appView,
         };
       });
-      get().pushToast('info', 'Projet supprimé');
+      void get().refreshStorageQuota();
+      get().pushToast('info', 'Projet supprimé définitivement');
     },
-    toggleFavoriteProject: (id) => {
+    toggleFavoriteProject: async (id) => {
       const target = get().projects.find((p) => p.id === id);
       if (!target) return;
-      const updated = { ...target, favorite: !target.favorite };
-      void saveProjectToDb(updated);
+      const updated = await projectService.updateProjectMetadata(target, { favorite: !target.favorite });
       set((s) => ({ projects: s.projects.map((p) => (p.id === id ? updated : p)) }));
     },
-    toggleArchiveProject: (id) => {
+    toggleArchiveProject: async (id) => {
       const target = get().projects.find((p) => p.id === id);
       if (!target) return;
-      const updated = { ...target, archived: !target.archived };
-      void saveProjectToDb(updated);
+      const updated = await projectService.updateProjectMetadata(target, { archived: !target.archived });
       set((s) => ({ projects: s.projects.map((p) => (p.id === id ? updated : p)) }));
+      get().pushToast('info', updated.archived ? 'Projet archivé' : 'Projet désarchivé');
+    },
+    purgeUnusedAssetsInProject: async (id) => {
+      const target = get().project?.id === id ? get().project! : get().projects.find((p) => p.id === id);
+      if (!target) return 0;
+      const { project: cleaned, removedCount } = await projectService.purgeUnusedAssets(target);
+      set((s) => ({
+        projects: s.projects.map((p) => (p.id === id ? cleaned : p)),
+        project: s.project?.id === id ? deepClone(cleaned) : s.project,
+      }));
+      void get().refreshStorageQuota();
+      get().pushToast('success', `${removedCount} ressource(s) inutilisée(s) nettoyée(s)`);
+      return removedCount;
     },
     importProjectJson: async (rawJson) => {
-      try {
-        const parsed = JSON.parse(rawJson) as StudioProject;
-        if (!parsed.pages || !Array.isArray(parsed.pages) || !parsed.settings) {
-          throw new Error('Structure .kadra.json invalide');
-        }
-        parsed.id = uid('proj');
-        parsed.updatedAt = Date.now();
-        await saveProjectToDb(parsed);
-        set((s) => ({ projects: [parsed, ...s.projects], project: parsed, appView: 'studio' }));
-        get().pushToast('success', `Projet « ${parsed.name} » importé`);
-        return true;
-      } catch (e) {
-        get().pushToast('error', 'Import échoué', (e as Error).message);
+      const blob = new Blob([rawJson], { type: 'application/json' });
+      return get().importBackupFile(blob, 'import.kadra.json');
+    },
+    importBackupFile: async (file, fileName) => {
+      const res = await backupService.parseAndRestoreBackupFile(file, fileName);
+      if (!res.ok || !res.project) {
+        get().pushToast('error', 'Import échoué', res.error);
         return false;
       }
+      const restored = res.project;
+      const pg = getActivePage(restored);
+      const checksum = computeProjectChecksum(restored);
+      set((s) => ({
+        projects: [restored, ...s.projects],
+        project: deepClone(restored),
+        appView: 'studio',
+        mode: 'design',
+        selectedNodeIds: [],
+        history: [makeHistoryEntry(restored, 'Import de sauvegarde')],
+        historyIndex: 0,
+        activeSequenceId: pg?.sequences[0]?.id || null,
+        saveStatus: 'saved',
+        lastSavedAt: restored.lastSavedAt || Date.now(),
+        lastSavedChecksum: checksum,
+      }));
+      void get().refreshStorageQuota();
+      get().pushToast('success', `Sauvegarde « ${restored.name} » restaurée`);
+      return true;
     },
     createSnapshot: (label) => {
       const cur = get().project;
       if (!cur) return;
-      const cloneNoSnaps = deepClone(cur);
-      cloneNoSnaps.snapshots = [];
+      const snap = backupService.createSnapshot(cur, label, false);
       commitProject((d) => {
-        d.snapshots.unshift({
-          id: uid('snap'),
-          label: label || `Version ${d.snapshots.length + 1}`,
-          timestamp: Date.now(),
-          summary: `${d.pages.length} page(s), ${d.components.length} composant(s)`,
-          data: JSON.stringify(cloneNoSnaps),
-        });
-        d.snapshots = d.snapshots.slice(0, 20);
-      }, `Snapshot : ${label}`, true);
-      get().pushToast('success', 'Point de restauration créé', label);
+        d.snapshots.unshift(snap);
+        d.snapshots = d.snapshots.slice(0, 30);
+      }, `Version : ${snap.label}`, true);
+      void get().flushPendingSave();
+      get().pushToast('success', 'Version enregistrée', snap.label);
+    },
+    createSnapshotForProject: async (projectId, label) => {
+      if (get().project?.id === projectId) {
+        get().createSnapshot(label);
+        return;
+      }
+      const target = get().projects.find((p) => p.id === projectId);
+      if (!target) return;
+      const snap = backupService.createSnapshot(target, label, false);
+      const next = deepClone(target);
+      next.snapshots.unshift(snap);
+      next.snapshots = next.snapshots.slice(0, 30);
+      const res = await backupService.saveProjectConfirmed(next, { force: true });
+      if (res.ok) {
+        set((s) => ({ projects: s.projects.map((p) => (p.id === projectId ? next : p)) }));
+        get().pushToast('success', 'Version créée', snap.label);
+      }
     },
     restoreSnapshot: (snapshotId) => {
       const cur = get().project;
-      const snap = cur?.snapshots.find((s) => s.id === snapshotId);
-      if (!cur || !snap) return;
-      try {
-        const restored = JSON.parse(snap.data) as StudioProject;
-        restored.snapshots = cur.snapshots;
-        restored.updatedAt = Date.now();
-        set({
-          project: restored,
-          selectedNodeIds: [],
-          history: [makeHistoryEntry(restored, `Restauration : ${snap.label}`)],
-          historyIndex: 0,
-        });
-        scheduleSave(restored);
-        get().pushToast('success', `Version « ${snap.label} » restaurée`);
-      } catch {
-        get().pushToast('error', 'Restauration impossible');
+      if (!cur) return;
+      const res = backupService.restoreSnapshotSafely(cur, snapshotId);
+      if (!res.ok || !res.project) {
+        get().pushToast('error', 'Restauration impossible', res.error);
+        return;
       }
+      const restored = res.project;
+      set({
+        project: restored,
+        selectedNodeIds: [],
+        history: [makeHistoryEntry(restored, `Restauration de version`)],
+        historyIndex: 0,
+      });
+      void persistConfirmed(restored, true);
+      get().pushToast('success', 'Version restaurée', 'Un point de sécurité de l’état précédent a été conservé.');
+    },
+    restoreSnapshotForProject: async (projectId, snapshotId) => {
+      if (get().project?.id === projectId) {
+        get().restoreSnapshot(snapshotId);
+        return true;
+      }
+      const target = get().projects.find((p) => p.id === projectId);
+      if (!target) return false;
+      const res = backupService.restoreSnapshotSafely(target, snapshotId);
+      if (!res.ok || !res.project) {
+        get().pushToast('error', 'Restauration impossible', res.error);
+        return false;
+      }
+      await persistConfirmed(res.project, true);
+      get().pushToast('success', 'Version restaurée (sauvegarde de sécurité créée)');
+      return true;
+    },
+    duplicateSnapshotAsProject: async (projectId, snapshotId) => {
+      const target = get().project?.id === projectId ? get().project! : get().projects.find((p) => p.id === projectId);
+      if (!target) return null;
+      const fresh = await backupService.duplicateSnapshotAsProject(target, snapshotId);
+      set((s) => ({ projects: [fresh, ...s.projects] }));
+      get().pushToast('success', `Nouveau projet créé depuis la version : ${fresh.name}`);
+      return fresh;
+    },
+    syncProjectNow: async (projectId) => {
+      const target = get().project?.id === projectId ? get().project! : get().projects.find((p) => p.id === projectId);
+      if (!target) return;
+      const res = await backupService.syncToServer(target, get().userProfile);
+      const updated = { ...target, syncStatus: res.status };
+      set((s) => ({
+        projects: s.projects.map((p) => (p.id === projectId ? updated : p)),
+        project: s.project?.id === projectId ? updated : s.project,
+      }));
+      get().pushToast(res.ok ? 'success' : 'info', res.ok ? 'Synchronisé' : 'Synchronisation locale', res.message);
     },
     forceSave: async () => {
+      if (autosaveTimer) {
+        window.clearTimeout(autosaveTimer);
+        autosaveTimer = null;
+      }
       const p = get().project;
-      if (!p) return;
-      set({ saveStatus: 'saving' });
-      await saveProjectToDb(p);
-      set({ saveStatus: 'saved' });
-      get().pushToast('success', 'Projet sauvegardé localement');
+      if (!p) return true;
+      const ok = await persistConfirmed(p, true);
+      if (ok) get().pushToast('success', 'Projet sauvegardé avec confirmation');
+      else get().pushToast('error', 'Échec de sauvegarde', get().saveError || undefined);
+      return ok;
+    },
+    flushPendingSave: async () => {
+      if (autosaveTimer) {
+        window.clearTimeout(autosaveTimer);
+        autosaveTimer = null;
+      }
+      const p = get().project;
+      if (!p) return true;
+      if (get().saveStatus === 'dirty' || get().saveStatus === 'error') {
+        return persistConfirmed(p, true);
+      }
+      return true;
     },
 
     // === HISTORIQUE ===

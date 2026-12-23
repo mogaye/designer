@@ -1,18 +1,25 @@
-import type { StudioNode, StudioPage, StudioProject } from '../types/studio';
+import type { ProjectInitialCanvas, ProjectType, StudioNode, StudioPage, StudioProject } from '../types/studio';
 import { DEFAULT_BREAKPOINTS, DEFAULT_DESIGN_TOKENS } from './constants';
 import { createNode, DEFAULT_PLACEHOLDER_IMG } from './elementFactory';
 import { SECTION_TEMPLATES } from './sectionTemplates';
 import { uid } from './utils';
 
-function createEmptyRoot(): { rootId: string; nodes: Record<string, StudioNode> } {
+function createEmptyRoot(opts?: {
+  backgroundColor?: string;
+  color?: string;
+  width?: number | 'auto';
+  height?: number | 'auto';
+}): { rootId: string; nodes: Record<string, StudioNode> } {
+  const wStr = opts?.width && opts.width !== 'auto' ? `${opts.width}px` : '100%';
+  const hStr = opts?.height && opts.height !== 'auto' ? `${opts.height}px` : '100vh';
   const root = createNode('main', null, {
     id: uid('root'),
     name: 'Page (Body)',
     styles: {
-      width: '100%',
-      minHeight: '100vh',
-      backgroundColor: '#090b12',
-      color: '#f8fafc',
+      width: wStr,
+      minHeight: hStr,
+      backgroundColor: opts?.backgroundColor || '#090b12',
+      color: opts?.color || '#f8fafc',
       fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
       display: 'flex',
       flexDirection: 'column',
@@ -37,22 +44,64 @@ function appendSection(page: StudioPage, templateId: string): string | null {
   return built.rootId;
 }
 
-export function createStarterProject(template: 'demo' | 'saas' | 'portfolio' | 'ecommerce' | 'blank' = 'demo', customName?: string): StudioProject {
+export interface CreateProjectOptions {
+  template: ProjectType;
+  name?: string;
+  description?: string;
+  folder?: string;
+  thumbnailColor?: string;
+  initialCanvas?: ProjectInitialCanvas;
+}
+
+/**
+ * Crée un projet totalement indépendant :
+ * - 'blank-project' : projet complètement vide, 0 section, 0 composant, 0 animation, 0 collection.
+ * - 'blank-page' : page totalement blanche (#ffffff) prête à sculpter depuis zéro avec dimensions choisies ou auto.
+ * - 'saas' | 'portfolio' | 'ecommerce' | 'demo' : modèles complets pré-structurés.
+ */
+export function createStarterProject(
+  templateOrOpts: ProjectType | 'blank' | CreateProjectOptions = 'demo',
+  customName?: string
+): StudioProject {
+  const opts: CreateProjectOptions =
+    typeof templateOrOpts === 'string'
+      ? {
+          template: templateOrOpts === 'blank' ? 'blank-project' : templateOrOpts,
+          name: customName,
+        }
+      : templateOrOpts;
+
+  const template = opts.template;
+  const isPureBlank = template === 'blank-project' || template === 'blank-page';
   const now = Date.now();
-  const homeRoot = createEmptyRoot();
+
+  const canvasBg =
+    opts.initialCanvas?.backgroundColor ||
+    (template === 'blank-page' ? '#ffffff' : template === 'blank-project' ? '#090b12' : '#090b12');
+  const canvasTextColor = canvasBg.toLowerCase() === '#ffffff' || canvasBg.toLowerCase() === '#fff' ? '#0f172a' : '#f8fafc';
+
+  const homeRoot = createEmptyRoot({
+    backgroundColor: canvasBg,
+    color: canvasTextColor,
+    width: opts.initialCanvas?.width,
+    height: opts.initialCanvas?.height,
+  });
+
   const homePage: StudioPage = {
     id: uid('pg'),
-    name: 'Accueil',
+    name: template === 'blank-page' ? 'Page blanche' : 'Accueil',
     folder: '/',
     isHome: true,
-    transition: 'fade',
+    transition: isPureBlank ? 'none' : 'fade',
     rootNodeId: homeRoot.rootId,
     nodes: homeRoot.nodes,
     sequences: [],
     interactions: [],
     seo: {
-      title: customName || 'Aura Studio — Création Web & Motion',
-      description: 'Site moderne conçu visuellement avec Kadra Studio, animations fluides et code propre exportable.',
+      title: opts.name || (isPureBlank ? 'Nouvelle page' : 'Aura Studio — Création Web & Motion'),
+      description: isPureBlank
+        ? ''
+        : 'Site moderne conçu visuellement avec Kadra Studio, animations fluides et code propre exportable.',
       slug: 'index',
       twitterCard: 'summary_large_image',
     },
@@ -70,7 +119,6 @@ export function createStarterProject(template: 'demo' | 'saas' | 'portfolio' | '
     appendSection(homePage, 'contact-section');
     appendSection(homePage, 'footer-modern');
 
-    // Crée une séquence timeline pré-configurée pour démonstration immédiate
     if (heroId) {
       const heroChildren = homePage.nodes[heroId]?.childrenIds || [];
       const titleNodeId = heroChildren[1];
@@ -175,169 +223,199 @@ export function createStarterProject(template: 'demo' | 'saas' | 'portfolio' | '
     appendSection(homePage, 'footer-modern');
   }
 
-  // Page secondaire "À propos"
-  const aboutRoot = createEmptyRoot();
-  const aboutPage: StudioPage = {
-    id: uid('pg'),
-    name: 'À propos',
-    folder: '/',
-    isHome: false,
-    transition: 'slide-left',
-    rootNodeId: aboutRoot.rootId,
-    nodes: aboutRoot.nodes,
-    sequences: [],
-    interactions: [],
-    seo: {
-      title: 'À propos — Aura Studio',
-      description: 'Découvrez l’équipe et la vision derrière notre studio.',
-      slug: 'a-propos',
-      twitterCard: 'summary',
-    },
-    order: 1,
-  };
-  if (template !== 'blank') {
+  const pages: StudioPage[] = [homePage];
+
+  if (!isPureBlank) {
+    const aboutRoot = createEmptyRoot();
+    const aboutPage: StudioPage = {
+      id: uid('pg'),
+      name: 'À propos',
+      folder: '/',
+      isHome: false,
+      transition: 'slide-left',
+      rootNodeId: aboutRoot.rootId,
+      nodes: aboutRoot.nodes,
+      sequences: [],
+      interactions: [],
+      seo: {
+        title: 'À propos — Aura Studio',
+        description: 'Découvrez l’équipe et la vision derrière notre studio.',
+        slug: 'a-propos',
+        twitterCard: 'summary',
+      },
+      order: 1,
+    };
     appendSection(aboutPage, 'header-glass');
     appendSection(aboutPage, 'hero-split');
     appendSection(aboutPage, 'footer-modern');
+    pages.push(aboutPage);
+
+    const firstBtnId = Object.values(homePage.nodes).find((n) => n.type === 'button')?.id;
+    if (firstBtnId) {
+      homePage.interactions.push({
+        id: uid('int'),
+        name: 'Navigation rapide vers Services',
+        enabled: true,
+        sourceNodeId: firstBtnId,
+        event: 'click',
+        conditions: [],
+        actions: [
+          {
+            id: uid('act'),
+            type: 'showToast',
+            value: 'Bienvenue sur Aura Studio — testez le mode Prévisualisation !',
+            secondaryValue: 'success',
+          },
+        ],
+      });
+    }
   }
 
-  // Interaction de démonstration
-  const firstBtnId = Object.values(homePage.nodes).find((n) => n.type === 'button')?.id;
-  if (firstBtnId) {
-    homePage.interactions.push({
-      id: uid('int'),
-      name: 'Navigation rapide vers Services',
-      enabled: true,
-      sourceNodeId: firstBtnId,
-      event: 'click',
-      conditions: [],
-      actions: [
-        {
-          id: uid('act'),
-          type: 'showToast',
-          value: 'Bienvenue sur Aura Studio — testez le mode Prévisualisation !',
-          secondaryValue: 'success',
-        },
-      ],
-    });
-  }
+  const defaultName =
+    template === 'saas'
+      ? 'Landing SaaS Moderne'
+      : template === 'portfolio'
+        ? 'Portfolio Créatif'
+        : template === 'ecommerce'
+          ? 'Boutique E-Commerce'
+          : template === 'blank-page'
+            ? 'Page Blanche'
+            : template === 'blank-project'
+              ? 'Projet Vierge'
+              : 'Aura Studio — Démo';
 
   return {
     id: uid('proj'),
-    name:
-      customName ||
-      (template === 'saas'
-        ? 'Landing SaaS Moderne'
-        : template === 'portfolio'
-          ? 'Portfolio Créatif'
-          : template === 'ecommerce'
-            ? 'Boutique E-Commerce'
-            : template === 'blank'
-              ? 'Nouveau Projet Vierge'
-              : 'Aura Studio — Démo'),
-    description: 'Projet créé dans Kadra Studio (sans IA requise).',
-    folder: 'Mes projets',
+    name: opts.name?.trim() || defaultName,
+    description:
+      opts.description?.trim() ||
+      (template === 'blank-page'
+        ? 'Page blanche totalement vierge prête pour une conception sur mesure.'
+        : template === 'blank-project'
+          ? 'Projet vide sans sections ni composants préinstallés.'
+          : 'Projet créé dans Kadra Studio (sans IA requise).'),
+    projectType: template,
+    folder: opts.folder || 'Mes projets',
     favorite: template === 'demo',
     archived: false,
+    trashed: false,
     thumbnailColor:
-      template === 'ecommerce'
+      opts.thumbnailColor ||
+      (template === 'ecommerce'
         ? 'linear-gradient(135deg,#0f766e,#1d4ed8)'
         : template === 'portfolio'
           ? 'linear-gradient(135deg,#7c3aed,#db2777)'
-          : template === 'blank'
-            ? 'linear-gradient(135deg,#1e293b,#334155)'
-            : 'linear-gradient(135deg,#312e81,#0891b2)',
+          : template === 'blank-page'
+            ? 'linear-gradient(135deg,#e2e8f0,#94a3b8)'
+            : template === 'blank-project'
+              ? 'linear-gradient(135deg,#1e293b,#334155)'
+              : 'linear-gradient(135deg,#312e81,#0891b2)'),
     createdAt: now,
     updatedAt: now,
-    pages: template === 'blank' ? [homePage] : [homePage, aboutPage],
+    lastSavedAt: now,
+    syncStatus: 'local-only',
+    initialCanvas: opts.initialCanvas || {
+      width: 'auto',
+      height: 'auto',
+      backgroundColor: canvasBg,
+    },
+    pages,
     activePageId: homePage.id,
     components: [],
     assets: [],
-    collections: [
-      {
-        id: uid('col'),
-        name: 'Produits',
-        slug: 'produits',
-        description: 'Catalogue dynamique de produits prêt à lier aux composants.',
-        fields: [
-          { id: 'f-name', name: 'Nom', key: 'name', type: 'text', required: true },
-          { id: 'f-price', name: 'Prix', key: 'price', type: 'number', required: true },
-          { id: 'f-cat', name: 'Catégorie', key: 'category', type: 'category' },
-          { id: 'f-desc', name: 'Description', key: 'description', type: 'richtext' },
-        ],
-        items: [
+    collections: isPureBlank
+      ? []
+      : [
           {
-            id: uid('ci'),
-            slug: 'casque-studio-horizon',
-            status: 'published',
-            values: { name: 'Casque Studio Horizon', price: 249, category: 'Audio', description: 'Casque fermé haute fidélité pour le mixage et la création.' },
-            createdAt: now,
-            updatedAt: now,
+            id: uid('col'),
+            name: 'Produits',
+            slug: 'produits',
+            description: 'Catalogue dynamique de produits prêt à lier aux composants.',
+            fields: [
+              { id: 'f-name', name: 'Nom', key: 'name', type: 'text', required: true },
+              { id: 'f-price', name: 'Prix', key: 'price', type: 'number', required: true },
+              { id: 'f-cat', name: 'Catégorie', key: 'category', type: 'category' },
+              { id: 'f-desc', name: 'Description', key: 'description', type: 'richtext' },
+            ],
+            items: [
+              {
+                id: uid('ci'),
+                slug: 'casque-studio-horizon',
+                status: 'published',
+                values: { name: 'Casque Studio Horizon', price: 249, category: 'Audio', description: 'Casque fermé haute fidélité pour le mixage et la création.' },
+                createdAt: now,
+                updatedAt: now,
+              },
+              {
+                id: uid('ci'),
+                slug: 'clavier-mecanique-k80',
+                status: 'published',
+                values: { name: 'Clavier Mécanique K80', price: 169, category: 'Périphériques', description: 'Châssis aluminium CNC et switches silencieux.' },
+                createdAt: now,
+                updatedAt: now,
+              },
+              {
+                id: uid('ci'),
+                slug: 'enceinte-nomade-sol',
+                status: 'draft',
+                values: { name: 'Enceinte Nomade Sol', price: 129, category: 'Audio', description: 'Son 360° et autonomie 20 heures.' },
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+          },
+        ],
+    variables: isPureBlank
+      ? []
+      : [
+          { id: 'var-cart-count', name: 'panier_nb', type: 'number', initialValue: '0', description: 'Nombre d’articles dans le panier' },
+          { id: 'var-theme', name: 'accent_actif', type: 'color', initialValue: '#6366f1', description: 'Couleur d’accent dynamique' },
+          { id: 'var-user-connected', name: 'connecte', type: 'boolean', initialValue: 'false', description: 'État simulé de connexion' },
+        ],
+    menus: isPureBlank
+      ? []
+      : [
+          {
+            id: uid('mn'),
+            name: 'Navigation principale',
+            items: [
+              { id: uid('mi'), label: 'Accueil', targetType: 'page', targetValue: homePage.id },
+              { id: uid('mi'), label: 'À propos', targetType: 'page', targetValue: pages[1].id },
+              { id: uid('mi'), label: 'Services', targetType: 'anchor', targetValue: '#services' },
+              { id: uid('mi'), label: 'Contact', targetType: 'anchor', targetValue: '#contact' },
+            ],
+          },
+        ],
+    customFiles: isPureBlank
+      ? []
+      : [
+          {
+            id: uid('cf'),
+            path: 'css/custom.css',
+            language: 'css',
+            content: `/* Ajoutez vos règles CSS personnalisées ici.\n   Elles sont conservées intactes lors de la synchronisation et de l'export. */\n`,
+            isUserEdited: false,
           },
           {
-            id: uid('ci'),
-            slug: 'clavier-mecanique-k80',
-            status: 'published',
-            values: { name: 'Clavier Mécanique K80', price: 169, category: 'Périphériques', description: 'Châssis aluminium CNC et switches silencieux.' },
-            createdAt: now,
-            updatedAt: now,
-          },
-          {
-            id: uid('ci'),
-            slug: 'enceinte-nomade-sol',
-            status: 'draft',
-            values: { name: 'Enceinte Nomade Sol', price: 129, category: 'Audio', description: 'Son 360° et autonomie 20 heures.' },
-            createdAt: now,
-            updatedAt: now,
+            id: uid('cf'),
+            path: 'js/custom.js',
+            language: 'javascript',
+            content: `// Script personnalisé exécuté après le chargement du site exporté.\nconsole.log('Site généré par Kadra Studio');\n`,
+            isUserEdited: false,
           },
         ],
-      },
-    ],
-    variables: [
-      { id: 'var-cart-count', name: 'panier_nb', type: 'number', initialValue: '0', description: 'Nombre d’articles dans le panier' },
-      { id: 'var-theme', name: 'accent_actif', type: 'color', initialValue: '#6366f1', description: 'Couleur d’accent dynamique' },
-      { id: 'var-user-connected', name: 'connecte', type: 'boolean', initialValue: 'false', description: 'État simulé de connexion' },
-    ],
-    menus: [
-      {
-        id: uid('mn'),
-        name: 'Navigation principale',
-        items: [
-          { id: uid('mi'), label: 'Accueil', targetType: 'page', targetValue: homePage.id },
-          ...(template !== 'blank' ? [{ id: uid('mi'), label: 'À propos', targetType: 'page' as const, targetValue: aboutPage.id }] : []),
-          { id: uid('mi'), label: 'Services', targetType: 'anchor', targetValue: '#services' },
-          { id: uid('mi'), label: 'Contact', targetType: 'anchor', targetValue: '#contact' },
-        ],
-      },
-    ],
-    customFiles: [
-      {
-        id: uid('cf'),
-        path: 'css/custom.css',
-        language: 'css',
-        content: `/* Ajoutez vos règles CSS personnalisées ici.\n   Elles sont conservées intactes lors de la synchronisation et de l'export. */\n`,
-        isUserEdited: false,
-      },
-      {
-        id: uid('cf'),
-        path: 'js/custom.js',
-        language: 'javascript',
-        content: `// Script personnalisé exécuté après le chargement du site exporté.\nconsole.log('Site généré par Kadra Studio');\n`,
-        isUserEdited: false,
-      },
-    ],
     settings: {
-      siteTitle: customName || 'Aura Studio',
-      siteDescription: 'Plateforme web conçue avec Kadra Studio.',
+      siteTitle: opts.name?.trim() || (isPureBlank ? 'Mon Site' : 'Aura Studio'),
+      siteDescription: isPureBlank ? '' : 'Plateforme web conçue avec Kadra Studio.',
       language: 'fr',
       baseUrl: 'https://exemple.fr',
-      robotsTxt: 'User-agent: *\nAllow: /\nSitemap: https://exemple.fr/sitemap.xml\n',
+      robotsTxt: 'User-agent: *\nAllow: /\n',
       redirects: [],
       globalCss: '',
       globalJs: '',
       externalScripts: [],
       externalStyles: [],
-      themeMode: 'dark',
+      themeMode: template === 'blank-page' ? 'light' : 'dark',
       breakpoints: DEFAULT_BREAKPOINTS.map((b) => ({ ...b })),
       designTokens: DEFAULT_DESIGN_TOKENS.map((t) => ({ ...t })),
       customFonts: [],

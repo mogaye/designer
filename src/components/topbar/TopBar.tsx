@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import {
+  AlertCircle,
+  ArrowLeft,
   Check,
   Cloud,
   Code2,
@@ -30,10 +32,12 @@ export function TopBar() {
   const mode = useStudioStore((s) => s.mode);
   const theme = useStudioStore((s) => s.theme);
   const saveStatus = useStudioStore((s) => s.saveStatus);
+  const saveError = useStudioStore((s) => s.saveError);
+  const lastSavedAt = useStudioStore((s) => s.lastSavedAt);
   const historyIndex = useStudioStore((s) => s.historyIndex);
   const historyLen = useStudioStore((s) => s.history.length);
 
-  const setAppView = useStudioStore((s) => s.setAppView);
+  const returnToHub = useStudioStore((s) => s.returnToHub);
   const setMode = useStudioStore((s) => s.setMode);
   const toggleTheme = useStudioStore((s) => s.toggleTheme);
   const undo = useStudioStore((s) => s.undo);
@@ -73,21 +77,17 @@ export function TopBar() {
       className="h-[46px] shrink-0 px-2.5 flex items-center justify-between gap-2 border-b select-none z-40"
       style={{ background: 'var(--k-bg-panel)', borderColor: 'var(--k-border)' }}
     >
-      {/* Gauche : Logo + Projet + Sauvegarde + Historique */}
+      {/* Gauche : Retour aux projets + Nom + Sauvegarde + Historique */}
       <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
-          onClick={() => setAppView('hub')}
-          className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-[var(--k-bg-hover)] transition-colors cursor-pointer shrink-0"
-          title="Espace Projets"
+          onClick={() => void returnToHub()}
+          className="flex items-center gap-1.5 px-2 py-1 rounded-lg border hover:bg-[var(--k-bg-hover)] transition-colors cursor-pointer shrink-0 text-[11px] font-medium"
+          style={{ borderColor: 'var(--k-border)', color: 'var(--k-text-secondary)' }}
+          title="Sauvegarder et retourner à l'Espace Projets"
         >
-          <span
-            className="w-6 h-6 rounded-md flex items-center justify-center text-white text-[12px] font-black shadow-sm"
-            style={{ background: 'linear-gradient(135deg, #6366f1 0%, #22d3ee 100%)' }}
-          >
-            K
-          </span>
-          <span className="font-bold text-[13px] tracking-tight hidden sm:inline">Kadra</span>
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Projets</span>
         </button>
 
         <span className="h-4 w-px" style={{ background: 'var(--k-border)' }} />
@@ -102,36 +102,76 @@ export function TopBar() {
               if (e.key === 'Enter') commitRename();
               if (e.key === 'Escape') setEditingName(false);
             }}
-            className="k-input h-6 px-2 text-[12px] font-medium w-[170px]"
+            className="k-input h-6 px-2 text-[12px] font-medium w-[160px]"
           />
         ) : (
           <button
             type="button"
             onClick={startRename}
-            className="text-[12px] font-medium truncate max-w-[170px] px-1.5 py-0.5 rounded hover:bg-[var(--k-bg-hover)] cursor-pointer"
+            className="text-[12px] font-semibold truncate max-w-[160px] px-1.5 py-0.5 rounded hover:bg-[var(--k-bg-hover)] cursor-pointer"
             title="Cliquer pour renommer le projet"
           >
             {project.name}
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={() => void forceSave()}
-          className="hidden md:flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full cursor-pointer hover:bg-[var(--k-bg-hover)]"
-          style={{
-            color:
-              saveStatus === 'saved'
-                ? 'var(--k-emerald)'
+        <div className="hidden md:flex items-center gap-1">
+          <span
+            className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium"
+            style={{
+              background:
+                saveStatus === 'error'
+                  ? 'rgba(244,63,94,0.16)'
+                  : saveStatus === 'saved'
+                    ? 'rgba(16,185,129,0.12)'
+                    : saveStatus === 'saving'
+                      ? 'rgba(34,211,238,0.14)'
+                      : 'rgba(245,158,11,0.14)',
+              color:
+                saveStatus === 'error'
+                  ? 'var(--k-rose)'
+                  : saveStatus === 'saved'
+                    ? 'var(--k-emerald)'
+                    : saveStatus === 'saving'
+                      ? 'var(--k-cyan)'
+                      : 'var(--k-amber)',
+            }}
+            title={
+              saveError
+                ? `Erreur : ${saveError}`
+                : lastSavedAt
+                  ? `Dernière sauvegarde confirmée : ${new Date(lastSavedAt).toLocaleTimeString('fr-FR')}`
+                  : 'Sauvegarde automatique locale'
+            }
+          >
+            {saveStatus === 'error' ? (
+              <AlertCircle className="w-3 h-3" />
+            ) : saveStatus === 'saved' ? (
+              <Check className="w-3 h-3" />
+            ) : (
+              <Cloud className="w-3 h-3" />
+            )}
+            <span>
+              {saveStatus === 'error'
+                ? 'Erreur sauvegarde'
                 : saveStatus === 'saving'
-                  ? 'var(--k-cyan)'
-                  : 'var(--k-amber)',
-          }}
-          title="Sauvegarde automatique locale (IndexedDB) — cliquer pour sauvegarder maintenant"
-        >
-          {saveStatus === 'saved' ? <Check className="w-3 h-3" /> : <Cloud className="w-3 h-3" />}
-          <span>{saveStatus === 'saved' ? 'Sauvegardé' : saveStatus === 'saving' ? 'Enregistrement...' : 'Modifié'}</span>
-        </button>
+                  ? 'Sauvegarde...'
+                  : saveStatus === 'dirty'
+                    ? 'Non sauvegardé'
+                    : lastSavedAt
+                      ? `Sauvegardé ${new Date(lastSavedAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`
+                      : 'Sauvegardé'}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void forceSave()}
+            className="w-6 h-6 rounded-md flex items-center justify-center hover:bg-[var(--k-bg-hover)] cursor-pointer"
+            title="Sauvegarder immédiatement (Ctrl+S)"
+          >
+            <Save className="w-3.5 h-3.5" style={{ color: saveStatus === 'dirty' ? 'var(--k-amber)' : 'var(--k-text-muted)' }} />
+          </button>
+        </div>
 
         <div className="flex items-center gap-0.5 ml-1">
           <button
@@ -265,7 +305,7 @@ export function TopBar() {
               style={{ background: 'var(--k-bg-panel)', borderColor: 'var(--k-border-strong)' }}
               onMouseLeave={() => setMenuOpen(false)}
             >
-              <MenuBtn icon={FolderOpen} label="Tous les projets" onClick={() => { setAppView('hub'); setMenuOpen(false); }} />
+              <MenuBtn icon={FolderOpen} label="Retour aux projets" onClick={() => { void returnToHub(); setMenuOpen(false); }} />
               <MenuBtn icon={Save} label="Créer un point de restauration" onClick={() => { createSnapshot(`Snapshot ${new Date().toLocaleTimeString('fr-FR')}`); setMenuOpen(false); }} />
               <MenuBtn icon={Bookmark} label="Enregistrer la disposition" onClick={() => { saveNamedLayout(); setMenuOpen(false); }} />
               <MenuBtn icon={RotateCcw} label="Restaurer disposition par défaut" onClick={() => { resetLayout(); setMenuOpen(false); }} />

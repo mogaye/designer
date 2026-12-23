@@ -350,7 +350,16 @@ export function CanvasViewport() {
           }}
         >
           {compareBps.map((bpItem, frameIdx) => {
-            const w = frameIdx === 0 && !multiCompare ? frameWidth : bpItem.width;
+            const customInitW =
+              frameIdx === 0 && !multiCompare && !customWidth && project.initialCanvas?.width && project.initialCanvas.width !== 'auto'
+                ? project.initialCanvas.width
+                : null;
+            const customInitH =
+              project.initialCanvas?.height && project.initialCanvas.height !== 'auto'
+                ? project.initialCanvas.height
+                : bpItem.height;
+            const w = frameIdx === 0 && !multiCompare ? (customInitW ?? frameWidth) : bpItem.width;
+            const rootBg = page.nodes[page.rootNodeId]?.styles?.backgroundColor || '#090b12';
             return (
               <div key={bpItem.id} className="flex flex-col items-center gap-1.5 shrink-0">
                 <div className="w-full flex items-center justify-between text-[11px] font-mono-num px-1" style={{ color: 'var(--k-text-muted)' }}>
@@ -361,8 +370,8 @@ export function CanvasViewport() {
                   className="relative shadow-2xl rounded-sm overflow-visible"
                   style={{
                     width: w,
-                    minHeight: bpItem.height,
-                    background: '#090b12',
+                    minHeight: customInitH,
+                    background: rootBg,
                     outline: '1px solid rgba(148,163,184,0.22)',
                   }}
                 >

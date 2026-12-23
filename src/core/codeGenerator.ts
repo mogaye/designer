@@ -65,9 +65,11 @@ export function generatePageCss(page: StudioPage, project: StudioProject, useCss
   const localFonts = buildLocalFontFaceCss(project);
   if (localFonts) blocks.push(localFonts);
 
+  const rootBg = page.nodes[page.rootNodeId]?.styles?.backgroundColor || '#090b12';
+  const rootColor = page.nodes[page.rootNodeId]?.styles?.color || '#f8fafc';
   blocks.push(`*, *::before, *::after { box-sizing: border-box; }`);
   blocks.push(`html { scroll-behavior: ${project.settings.enableSmoothScroll ? 'smooth' : 'auto'}; }`);
-  blocks.push(`body { margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; background: #090b12; color: #f8fafc; overflow-x: hidden; }`);
+  blocks.push(`body { margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; background: ${rootBg}; color: ${rootColor}; overflow-x: hidden; }`);
   blocks.push(`img { max-width: 100%; display: block; }`);
   blocks.push(`a { color: inherit; }`);
 

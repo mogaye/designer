@@ -873,19 +873,62 @@ export interface ProjectVersionSnapshot {
   label: string;
   timestamp: number;
   summary: string;
+  pagesCount?: number;
+  nodesCount?: number;
+  assetsCount?: number;
+  animationsCount?: number;
+  interactionsCount?: number;
+  checksum?: string;
+  isAutoSafety?: boolean;
   data: string; // JSON sérialisé du projet (sans versions imbriquées)
+}
+
+export type ProjectType =
+  | 'blank-project'
+  | 'blank-page'
+  | 'saas'
+  | 'portfolio'
+  | 'ecommerce'
+  | 'demo'
+  | 'custom';
+
+export type SaveStatus = 'saved' | 'saving' | 'dirty' | 'error';
+export type SyncStatus = 'local-only' | 'synced' | 'pending' | 'conflict';
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  avatarColor: string;
+  autoSaveDelayMs: number;
+  serverSyncEnabled: boolean;
+  serverEndpoint?: string;
+}
+
+export interface ProjectInitialCanvas {
+  width: number | 'auto';
+  height: number | 'auto';
+  backgroundColor: string;
 }
 
 export interface StudioProject {
   id: string;
   name: string;
   description: string;
+  projectType?: ProjectType;
   folder: string;
   favorite: boolean;
   archived: boolean;
+  trashed?: boolean;
+  trashedAt?: number;
   thumbnailColor: string;
   createdAt: number;
   updatedAt: number;
+  lastSavedAt?: number;
+  syncStatus?: SyncStatus;
+  checksum?: string;
+  initialCanvas?: ProjectInitialCanvas;
   pages: StudioPage[];
   activePageId: string;
   components: StudioComponent[];
