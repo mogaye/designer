@@ -1,0 +1,157 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --k-bg-app: #090b10;
+  --k-bg-panel: #10131b;
+  --k-bg-panel-alt: #151924;
+  --k-bg-elevated: #1c2130;
+  --k-bg-input: #0c0f16;
+  --k-bg-hover: #22283a;
+  --k-bg-canvas-well: #06070a;
+  --k-border: #222838;
+  --k-border-subtle: #181d2a;
+  --k-border-strong: #323b52;
+  --k-text: #eef1f7;
+  --k-text-secondary: #a2acc4;
+  --k-text-muted: #67728c;
+  --k-accent: #6366f1;
+  --k-accent-hover: #7c7ff5;
+  --k-accent-soft: rgba(99, 102, 241, 0.16);
+  --k-cyan: #22d3ee;
+  --k-emerald: #10b981;
+  --k-amber: #f59e0b;
+  --k-rose: #f43f5e;
+  --k-purple: #a855f7;
+  --k-scrollbar: #272f44;
+  --k-scrollbar-hover: #3b4663;
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --k-bg-app: #eef1f6;
+  --k-bg-panel: #ffffff;
+  --k-bg-panel-alt: #f5f7fb;
+  --k-bg-elevated: #e8ecf4;
+  --k-bg-input: #f8f9fc;
+  --k-bg-hover: #e4e8f2;
+  --k-bg-canvas-well: #dde2ec;
+  --k-border: #d5dce8;
+  --k-border-subtle: #e7ebf3;
+  --k-border-strong: #b6c1d6;
+  --k-text: #111827;
+  --k-text-secondary: #475569;
+  --k-text-muted: #7c8aa0;
+  --k-accent: #4f46e5;
+  --k-accent-hover: #4338ca;
+  --k-accent-soft: rgba(79, 70, 229, 0.12);
+  --k-cyan: #0891b2;
+  --k-emerald: #059669;
+  --k-amber: #d97706;
+  --k-rose: #e11d48;
+  --k-purple: #9333ea;
+  --k-scrollbar: #cbd5e1;
+  --k-scrollbar-hover: #94a3b8;
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--k-bg-app);
+  color: var(--k-text);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 12px;
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--k-scrollbar);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--k-scrollbar-hover);
+}
+
+/* Canvas transparency checkerboard */
+.k-checkerboard {
+  background-image: linear-gradient(45deg, rgba(128, 128, 128, 0.12) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(128, 128, 128, 0.12) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(128, 128, 128, 0.12) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(128, 128, 128, 0.12) 75%);
+  background-size: 12px 12px;
+  background-position: 0 0, 0 6px, 6px -6px, -6px 0;
+}
+
+/* Studio well dot grid */
+.k-canvas-well-bg {
+  background-color: var(--k-bg-canvas-well);
+  background-image: radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Utility borders/surfaces */
+.k-surface {
+  background-color: var(--k-bg-panel);
+  border-color: var(--k-border);
+}
+.k-surface-alt {
+  background-color: var(--k-bg-panel-alt);
+  border-color: var(--k-border);
+}
+.k-input {
+  background-color: var(--k-bg-input);
+  border: 1px solid var(--k-border);
+  color: var(--k-text);
+  border-radius: 6px;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.k-input:focus {
+  border-color: var(--k-accent);
+  box-shadow: 0 0 0 2px var(--k-accent-soft);
+}
+
+/* Studio animations preview keyframes */
+@keyframes k-fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes k-pulse-dot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.5; transform: scale(0.85); } }
+.k-animate-fade { animation: k-fadeIn 180ms ease-out; }
+.k-pulse-dot { animation: k-pulse-dot 2s infinite; }
+
+/* Remove default number spinners */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+/* Contenteditable clean outline */
+[contenteditable="true"]:focus {
+  outline: 2px solid var(--k-cyan);
+  outline-offset: 2px;
+  border-radius: 2px;
+}

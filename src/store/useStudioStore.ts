@@ -1,0 +1,1376 @@
+import { create } from 'zustand';
+import { createNode } from '../core/elementFactory';
+import { createStarterProject } from '../core/projectTemplates';
+import { SECTION_TEMPLATES } from '../core/sectionTemplates';
+import {
+  DEFAULT_WORKSPACE_LAYOUT,
+  deleteProjectFromDb,
+  loadAllProjects,
+  loadPref,
+  savePref,
+  saveProjectToDb,
+} from '../core/storage';
+import { cloneSubtreeWithNewIds, collectSubtreeIds, deepClone, isDescendant, slugify, uid } from '../core/utils';
+import type {
+  AnimationSequence,
+  AnimatableProperty,
+  AppView,
+  CmsCollection,
+  CmsItem,
+  ConsoleEntry,
+  CustomCodeFile,
+  ElementStateId,
+  ElementType,
+  HistoryEntry,
+  InteractionRule,
+  LeftToolId,
+  MediaAsset,
+  NodeAnimation,
+  ProjectSettings,
+  ProjectVariable,
+  StudioComponent,
+  StudioMode,
+  StudioNode,
+  StudioPage,
+  StudioProject,
+  StyleProperties,
+  ThemeMode,
+  TimelineKeyframe,
+  ToastMessage,
+  WorkspaceLayout,
+} from '../types/studio';
+
+export type VectorTool = 'none' | 'rect' | 'circle' | 'ellipse' | 'line' | 'arrow' | 'polygon' | 'star' | 'pen' | 'freehand';
+
+const MAX_HISTORY = 40;
+let autosaveTimer: number | null = null;
+
+interface StudioState {
+  // Init & Navigation
+  initialized: boolean;
+  appView: AppView;
+  mode: StudioMode;
+  theme: ThemeMode;
+  activeLeftTool: LeftToolId | null;
+  activeBreakpointId: string;
+  activeStateId: ElementStateId;
+  activeModal: null | 'export' | 'settings' | 'publish' | 'image-editor';
+  editingAssetId: string | null;
+
+  // Projects
+  projects: StudioProject[];
+  project: StudioProject | null;
+  saveStatus: 'saved' | 'saving' | 'dirty';
+
+  // Selection & Canvas
+  selectedNodeIds: string[];
+  hoveredNodeId: string | null;
+  zoom: number;
+  pan: { x: number; y: number };
+  canvasTool: 'select' | 'pan' | 'vector';
+  vectorTool: VectorTool;
+  editingTextNodeId: string | null;
+  multiCanvasCompare: boolean;
+  clipboardNodes: { rootId: string; nodes: Record<string, StudioNode> } | null;
+  clipboardStyles: Partial<StyleProperties> | null;
+
+  // History
+  history: HistoryEntry[];
+  historyIndex: number;
+
+  // Timeline
+  activeSequenceId: string | null;
+  timelineTimeMs: number;
+  timelinePlaying: boolean;
+  timelineLoop: boolean;
+  timelineZoom: number; // px par seconde
+  timelineSpeed: number;
+  previewAnimNonce: number;
+
+  // Workspace & Logs
+  layout: WorkspaceLayout;
+  consoleEntries: ConsoleEntry[];
+  toasts: ToastMessage[];
+  contextMenu: { x: number; y: number; nodeId: string | null } | null;
+
+  // Actions init & UI
+  init: () => Promise<void>;
+  setAppView: (view: AppView) => void;
+  setMode: (mode: StudioMode) => void;
+  toggleTheme: () => void;
+  setActiveLeftTool: (tool: LeftToolId | null) => void;
+  setActiveBreakpoint: (bpId: string) => void;
+  setActiveState: (stateId: ElementStateId) => void;
+  setActiveModal: (modal: StudioState['activeModal'], assetId?: string | null) => void;
+  updateLayout: (patch: Partial<WorkspaceLayout>) => void;
+  resetLayout: () => void;
+  saveNamedLayout: () => void;
+  setZoom: (zoom: number) => void;
+  setPan: (pan: { x: number; y: number }) => void;
+  setCanvasTool: (tool: 'select' | 'pan' | 'vector') => void;
+  setVectorTool: (vt: VectorTool) => void;
+  setMultiCanvasCompare: (v: boolean) => void;
+  setEditingTextNodeId: (id: string | null) => void;
+  setContextMenu: (cm: StudioState['contextMenu']) => void;
+  addLog: (level: ConsoleEntry['level'], source: string, message: string) => void;
+  clearLogs: () => void;
+  pushToast: (type: ToastMessage['type'], title: string, description?: string) => void;
+  dismissToast: (id: string) => void;
+
+  // Project CRUD
+  createProject: (template: 'demo' | 'saas' | 'portfolio' | 'ecommerce' | 'blank', name?: string) => Promise<void>;
+  openProject: (id: string) => void;
+  renameProject: (id: string, name: string) => void;
+  duplicateProject: (id: string) => Promise<void>;
+  deleteProject: (id: string) => Promise<void>;
+  toggleFavoriteProject: (id: string) => void;
+  toggleArchiveProject: (id: string) => void;
+  importProjectJson: (rawJson: string) => Promise<boolean>;
+  createSnapshot: (label: string) => void;
+  restoreSnapshot: (snapshotId: string) => void;
+  forceSave: () => Promise<void>;
+
+  // History
+  undo: () => void;
+  redo: () => void;
+  jumpToHistory: (index: number) => void;
+
+  // Pages
+  setActivePage: (pageId: string) => void;
+  addPage: (name: string, opts?: { folder?: string; is404?: boolean; isDynamic?: boolean; dynamicCollectionId?: string }) => void;
+  duplicatePage: (pageId: string) => void;
+  deletePage: (pageId: string) => void;
+  updatePage: (pageId: string, patch: Partial<StudioPage>) => void;
+  setHomePage: (pageId: string) => void;
+  reorderPages: (fromIdx: number, toIdx: number) => void;
+
+  // Nodes / Elements
+  selectNodes: (ids: string[], append?: boolean) => void;
+  setHoveredNode: (id: string | null) => void;
+  addElement: (type: ElementType, parentId?: string | null, overrides?: Partial<StudioNode>) => string | null;
+  insertSectionTemplate: (templateId: string) => void;
+  updateNode: (nodeId: string, patch: Partial<StudioNode>, label?: string, skipHistory?: boolean) => void;
+  updateNodeStyles: (nodeId: string, stylePatch: Partial<StyleProperties>, target?: 'auto' | 'base' | 'state', skipHistory?: boolean) => void;
+  resetResponsiveOverride: (nodeId: string, prop: string) => void;
+  toggleNodeHiddenAtBreakpoint: (nodeId: string) => void;
+  updateNodeContent: (nodeId: string, contentPatch: Partial<StudioNode['content']>, skipHistory?: boolean) => void;
+  updateNodeAccessibility: (nodeId: string, patch: Partial<StudioNode['accessibility']>) => void;
+  deleteNodes: (ids: string[]) => void;
+  duplicateNodes: (ids: string[]) => void;
+  copyNodes: (ids: string[]) => void;
+  pasteNodes: (targetParentId?: string | null) => void;
+  copyStyles: (nodeId: string) => void;
+  pasteStyles: (targetIds: string[]) => void;
+  groupNodes: (ids: string[]) => void;
+  ungroupNode: (groupId: string) => void;
+  reparentNode: (nodeId: string, newParentId: string, index?: number) => void;
+  reorderNodeZ: (nodeId: string, dir: 'front' | 'back' | 'forward' | 'backward') => void;
+  alignSelected: (mode: 'left' | 'center-x' | 'right' | 'top' | 'center-y' | 'bottom' | 'distribute-x' | 'distribute-y') => void;
+  replaceActivePageNodes: (nodes: Record<string, StudioNode>, label: string) => void;
+
+  // Animations & Timeline
+  triggerPreviewAnimations: () => void;
+  addNodeAnimation: (nodeId: string, anim: NodeAnimation) => void;
+  updateNodeAnimation: (nodeId: string, animId: string, patch: Partial<NodeAnimation>) => void;
+  removeNodeAnimation: (nodeId: string, animId: string) => void;
+  setActiveSequence: (id: string | null) => void;
+  addSequence: (name: string, scope?: 'global' | 'section') => void;
+  deleteSequence: (id: string) => void;
+  updateSequence: (id: string, patch: Partial<AnimationSequence>) => void;
+  addTimelineTrack: (seqId: string, nodeId: string, property: AnimatableProperty) => void;
+  deleteTimelineTrack: (seqId: string, trackId: string) => void;
+  toggleTrackFlag: (seqId: string, trackId: string, flag: 'locked' | 'hidden' | 'muted') => void;
+  addKeyframe: (seqId: string, trackId: string, time: number, value: string | number, easing?: string) => void;
+  updateKeyframe: (seqId: string, trackId: string, kfId: string, patch: Partial<TimelineKeyframe>, skipHistory?: boolean) => void;
+  deleteKeyframe: (seqId: string, trackId: string, kfId: string) => void;
+  addTimelineMarker: (seqId: string, time: number, label: string) => void;
+  setTimelineTime: (ms: number) => void;
+  setTimelinePlaying: (playing: boolean) => void;
+  setTimelineZoom: (z: number) => void;
+  setTimelineSpeed: (s: number) => void;
+  setTimelineLoop: (l: boolean) => void;
+
+  // Interactions & Variables
+  addInteractionRule: (rule: InteractionRule) => void;
+  updateInteractionRule: (id: string, patch: Partial<InteractionRule>) => void;
+  deleteInteractionRule: (id: string) => void;
+  addVariable: (variable: ProjectVariable) => void;
+  updateVariable: (id: string, patch: Partial<ProjectVariable>) => void;
+  deleteVariable: (id: string) => void;
+
+  // Components
+  createComponentFromNode: (nodeId: string, name: string, scope?: 'global' | 'local') => void;
+  instantiateComponent: (componentId: string) => void;
+  deleteComponent: (id: string) => void;
+  saveComponentVersion: (componentId: string, label: string) => void;
+  restoreComponentVersion: (componentId: string, versionId: string) => void;
+  addComponentVariant: (componentId: string, name: string) => void;
+  importComponentJson: (json: string) => void;
+
+  // Media
+  addAsset: (asset: MediaAsset) => void;
+  updateAsset: (id: string, patch: Partial<MediaAsset>) => void;
+  deleteAsset: (id: string) => void;
+  replaceAssetEverywhere: (oldId: string, newAsset: MediaAsset) => void;
+
+  // CMS
+  addCollection: (name: string) => void;
+  deleteCollection: (id: string) => void;
+  addCollectionField: (colId: string, name: string, type: CmsCollection['fields'][number]['type']) => void;
+  addCollectionItem: (colId: string, values: CmsItem['values']) => void;
+  updateCollectionItem: (colId: string, itemId: string, patch: Partial<CmsItem>) => void;
+  deleteCollectionItem: (colId: string, itemId: string) => void;
+
+  // Custom Code & Settings
+  updateSettings: (patch: Partial<ProjectSettings>) => void;
+  upsertCustomFile: (file: CustomCodeFile) => void;
+  deleteCustomFile: (id: string) => void;
+}
+
+function getActivePage(project: StudioProject | null): StudioPage | null {
+  if (!project) return null;
+  return project.pages.find((p) => p.id === project.activePageId) || project.pages[0] || null;
+}
+
+function makeHistoryEntry(project: StudioProject, label: string): HistoryEntry {
+  return {
+    id: uid('h'),
+    label,
+    timestamp: Date.now(),
+    pages: deepClone(project.pages),
+    activePageId: project.activePageId,
+    components: deepClone(project.components),
+    collections: deepClone(project.collections),
+    variables: deepClone(project.variables),
+    settings: deepClone(project.settings),
+  };
+}
+
+export const useStudioStore = create<StudioState>((set, get) => {
+  const scheduleSave = (project: StudioProject) => {
+    set({ saveStatus: 'dirty' });
+    if (autosaveTimer) window.clearTimeout(autosaveTimer);
+    autosaveTimer = window.setTimeout(async () => {
+      set({ saveStatus: 'saving' });
+      await saveProjectToDb(project);
+      set((s) => ({
+        saveStatus: 'saved',
+        projects: s.projects.some((p) => p.id === project.id)
+          ? s.projects.map((p) => (p.id === project.id ? project : p))
+          : [project, ...s.projects],
+      }));
+    }, 600);
+  };
+
+  const commitProject = (updater: (draft: StudioProject) => void, label: string, skipHistory = false) => {
+    const current = get().project;
+    if (!current) return;
+    const next = deepClone(current);
+    updater(next);
+    next.updatedAt = Date.now();
+
+    if (skipHistory) {
+      set({ project: next });
+      scheduleSave(next);
+      return;
+    }
+
+    const entry = makeHistoryEntry(next, label);
+    const baseHist = get().history.slice(0, get().historyIndex + 1);
+    const newHist = [...baseHist, entry].slice(-MAX_HISTORY);
+    set({
+      project: next,
+      history: newHist,
+      historyIndex: newHist.length - 1,
+    });
+    scheduleSave(next);
+  };
+
+  return {
+    initialized: false,
+    appView: 'studio',
+    mode: 'design',
+    theme: 'dark',
+    activeLeftTool: 'add',
+    activeBreakpointId: 'desktop-lg',
+    activeStateId: 'normal',
+    activeModal: null,
+    editingAssetId: null,
+
+    projects: [],
+    project: null,
+    saveStatus: 'saved',
+
+    selectedNodeIds: [],
+    hoveredNodeId: null,
+    zoom: 0.78,
+    pan: { x: 0, y: 0 },
+    canvasTool: 'select',
+    vectorTool: 'none',
+    editingTextNodeId: null,
+    multiCanvasCompare: false,
+    clipboardNodes: null,
+    clipboardStyles: null,
+
+    history: [],
+    historyIndex: -1,
+
+    activeSequenceId: null,
+    timelineTimeMs: 0,
+    timelinePlaying: false,
+    timelineLoop: true,
+    timelineZoom: 260,
+    timelineSpeed: 1,
+    previewAnimNonce: 0,
+
+    layout: DEFAULT_WORKSPACE_LAYOUT,
+    consoleEntries: [
+      { id: uid('log'), level: 'info', source: 'Kadra Studio', message: 'Studio initialisé — moteur déterministe prêt (aucune IA requise).', timestamp: Date.now() },
+    ],
+    toasts: [],
+    contextMenu: null,
+
+    init: async () => {
+      if (get().initialized) return;
+      const savedTheme = (await loadPref<ThemeMode>('theme')) || 'dark';
+      document.documentElement.setAttribute('data-theme', savedTheme);
+      const savedLayout = (await loadPref<WorkspaceLayout>('layout')) || DEFAULT_WORKSPACE_LAYOUT;
+      let projects = await loadAllProjects();
+
+      if (projects.length === 0) {
+        const demo = createStarterProject('demo');
+        await saveProjectToDb(demo);
+        projects = [demo];
+      }
+
+      const active = projects[0];
+      const page = getActivePage(active);
+      set({
+        initialized: true,
+        theme: savedTheme,
+        layout: { ...DEFAULT_WORKSPACE_LAYOUT, ...savedLayout },
+        projects,
+        project: active,
+        appView: 'studio',
+        history: [makeHistoryEntry(active, 'Ouverture du projet')],
+        historyIndex: 0,
+        activeSequenceId: page?.sequences[0]?.id || null,
+      });
+    },
+
+    setAppView: (appView) => set({ appView, timelinePlaying: false }),
+    setMode: (mode) => {
+      set((s) => ({
+        mode,
+        timelinePlaying: false,
+        layout: mode === 'animation' ? { ...s.layout, timelineVisible: true } : s.layout,
+      }));
+    },
+    toggleTheme: () => {
+      const next: ThemeMode = get().theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      void savePref('theme', next);
+      set({ theme: next });
+    },
+    setActiveLeftTool: (tool) =>
+      set((s) => ({
+        activeLeftTool: s.activeLeftTool === tool ? null : tool,
+        layout: tool ? { ...s.layout, leftVisible: true } : s.layout,
+      })),
+    setActiveBreakpoint: (activeBreakpointId) => set({ activeBreakpointId }),
+    setActiveState: (activeStateId) => set({ activeStateId }),
+    setActiveModal: (activeModal, assetId = null) => set({ activeModal, editingAssetId: assetId }),
+    updateLayout: (patch) => {
+      const next = { ...get().layout, ...patch };
+      set({ layout: next });
+      void savePref('layout', next);
+    },
+    resetLayout: () => {
+      set({ layout: DEFAULT_WORKSPACE_LAYOUT });
+      void savePref('layout', DEFAULT_WORKSPACE_LAYOUT);
+      get().pushToast('info', 'Disposition réinitialisée');
+    },
+    saveNamedLayout: () => {
+      void savePref('layout', get().layout);
+      get().pushToast('success', 'Disposition enregistrée');
+    },
+    setZoom: (zoom) => set({ zoom: Math.max(0.2, Math.min(2.5, Number(zoom.toFixed(2)))) }),
+    setPan: (pan) => set({ pan }),
+    setCanvasTool: (canvasTool) => set({ canvasTool }),
+    setVectorTool: (vectorTool) => set({ vectorTool, canvasTool: vectorTool === 'none' ? 'select' : 'vector' }),
+    setMultiCanvasCompare: (multiCanvasCompare) => set({ multiCanvasCompare }),
+    setEditingTextNodeId: (editingTextNodeId) => set({ editingTextNodeId }),
+    setContextMenu: (contextMenu) => set({ contextMenu }),
+    addLog: (level, source, message) =>
+      set((s) => ({
+        consoleEntries: [...s.consoleEntries.slice(-199), { id: uid('log'), level, source, message, timestamp: Date.now() }],
+      })),
+    clearLogs: () => set({ consoleEntries: [] }),
+    pushToast: (type, title, description) => {
+      const id = uid('toast');
+      set((s) => ({ toasts: [...s.toasts.slice(-4), { id, type, title, description }] }));
+      window.setTimeout(() => get().dismissToast(id), 3400);
+    },
+    dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+    // === PROJETS ===
+    createProject: async (template, name) => {
+      const proj = createStarterProject(template, name);
+      await saveProjectToDb(proj);
+      const pg = getActivePage(proj);
+      set((s) => ({
+        projects: [proj, ...s.projects],
+        project: proj,
+        appView: 'studio',
+        mode: 'design',
+        selectedNodeIds: [],
+        history: [makeHistoryEntry(proj, 'Création du projet')],
+        historyIndex: 0,
+        activeSequenceId: pg?.sequences[0]?.id || null,
+        saveStatus: 'saved',
+      }));
+      get().pushToast('success', `Projet « ${proj.name} » créé`);
+    },
+    openProject: (id) => {
+      const found = get().projects.find((p) => p.id === id);
+      if (!found) return;
+      const pg = getActivePage(found);
+      set({
+        project: deepClone(found),
+        appView: 'studio',
+        mode: 'design',
+        selectedNodeIds: [],
+        history: [makeHistoryEntry(found, 'Ouverture du projet')],
+        historyIndex: 0,
+        activeSequenceId: pg?.sequences[0]?.id || null,
+        timelineTimeMs: 0,
+        timelinePlaying: false,
+      });
+    },
+    renameProject: (id, name) => {
+      const clean = name.trim() || 'Projet sans titre';
+      set((s) => ({
+        projects: s.projects.map((p) => (p.id === id ? { ...p, name: clean, updatedAt: Date.now() } : p)),
+      }));
+      if (get().project?.id === id) {
+        commitProject((d) => { d.name = clean; }, 'Renommer projet', true);
+      } else {
+        const target = get().projects.find((p) => p.id === id);
+        if (target) void saveProjectToDb(target);
+      }
+    },
+    duplicateProject: async (id) => {
+      const orig = get().projects.find((p) => p.id === id);
+      if (!orig) return;
+      const copy = deepClone(orig);
+      copy.id = uid('proj');
+      copy.name = `${orig.name} (copie)`;
+      copy.createdAt = Date.now();
+      copy.updatedAt = Date.now();
+      await saveProjectToDb(copy);
+      set((s) => ({ projects: [copy, ...s.projects] }));
+      get().pushToast('success', 'Projet dupliqué');
+    },
+    deleteProject: async (id) => {
+      await deleteProjectFromDb(id);
+      set((s) => {
+        const remaining = s.projects.filter((p) => p.id !== id);
+        const needSwitch = s.project?.id === id;
+        return {
+          projects: remaining,
+          project: needSwitch ? (remaining[0] || null) : s.project,
+          appView: needSwitch && remaining.length === 0 ? 'hub' : s.appView,
+        };
+      });
+      get().pushToast('info', 'Projet supprimé');
+    },
+    toggleFavoriteProject: (id) => {
+      const target = get().projects.find((p) => p.id === id);
+      if (!target) return;
+      const updated = { ...target, favorite: !target.favorite };
+      void saveProjectToDb(updated);
+      set((s) => ({ projects: s.projects.map((p) => (p.id === id ? updated : p)) }));
+    },
+    toggleArchiveProject: (id) => {
+      const target = get().projects.find((p) => p.id === id);
+      if (!target) return;
+      const updated = { ...target, archived: !target.archived };
+      void saveProjectToDb(updated);
+      set((s) => ({ projects: s.projects.map((p) => (p.id === id ? updated : p)) }));
+    },
+    importProjectJson: async (rawJson) => {
+      try {
+        const parsed = JSON.parse(rawJson) as StudioProject;
+        if (!parsed.pages || !Array.isArray(parsed.pages) || !parsed.settings) {
+          throw new Error('Structure .kadra.json invalide');
+        }
+        parsed.id = uid('proj');
+        parsed.updatedAt = Date.now();
+        await saveProjectToDb(parsed);
+        set((s) => ({ projects: [parsed, ...s.projects], project: parsed, appView: 'studio' }));
+        get().pushToast('success', `Projet « ${parsed.name} » importé`);
+        return true;
+      } catch (e) {
+        get().pushToast('error', 'Import échoué', (e as Error).message);
+        return false;
+      }
+    },
+    createSnapshot: (label) => {
+      const cur = get().project;
+      if (!cur) return;
+      const cloneNoSnaps = deepClone(cur);
+      cloneNoSnaps.snapshots = [];
+      commitProject((d) => {
+        d.snapshots.unshift({
+          id: uid('snap'),
+          label: label || `Version ${d.snapshots.length + 1}`,
+          timestamp: Date.now(),
+          summary: `${d.pages.length} page(s), ${d.components.length} composant(s)`,
+          data: JSON.stringify(cloneNoSnaps),
+        });
+        d.snapshots = d.snapshots.slice(0, 20);
+      }, `Snapshot : ${label}`, true);
+      get().pushToast('success', 'Point de restauration créé', label);
+    },
+    restoreSnapshot: (snapshotId) => {
+      const cur = get().project;
+      const snap = cur?.snapshots.find((s) => s.id === snapshotId);
+      if (!cur || !snap) return;
+      try {
+        const restored = JSON.parse(snap.data) as StudioProject;
+        restored.snapshots = cur.snapshots;
+        restored.updatedAt = Date.now();
+        set({
+          project: restored,
+          selectedNodeIds: [],
+          history: [makeHistoryEntry(restored, `Restauration : ${snap.label}`)],
+          historyIndex: 0,
+        });
+        scheduleSave(restored);
+        get().pushToast('success', `Version « ${snap.label} » restaurée`);
+      } catch {
+        get().pushToast('error', 'Restauration impossible');
+      }
+    },
+    forceSave: async () => {
+      const p = get().project;
+      if (!p) return;
+      set({ saveStatus: 'saving' });
+      await saveProjectToDb(p);
+      set({ saveStatus: 'saved' });
+      get().pushToast('success', 'Projet sauvegardé localement');
+    },
+
+    // === HISTORIQUE ===
+    undo: () => {
+      const { historyIndex, history, project } = get();
+      if (!project || historyIndex <= 0) return;
+      const target = history[historyIndex - 1];
+      const next: StudioProject = {
+        ...project,
+        pages: deepClone(target.pages),
+        activePageId: target.activePageId,
+        components: deepClone(target.components),
+        collections: deepClone(target.collections),
+        variables: deepClone(target.variables),
+        settings: deepClone(target.settings),
+        updatedAt: Date.now(),
+      };
+      set({ project: next, historyIndex: historyIndex - 1 });
+      scheduleSave(next);
+    },
+    redo: () => {
+      const { historyIndex, history, project } = get();
+      if (!project || historyIndex >= history.length - 1) return;
+      const target = history[historyIndex + 1];
+      const next: StudioProject = {
+        ...project,
+        pages: deepClone(target.pages),
+        activePageId: target.activePageId,
+        components: deepClone(target.components),
+        collections: deepClone(target.collections),
+        variables: deepClone(target.variables),
+        settings: deepClone(target.settings),
+        updatedAt: Date.now(),
+      };
+      set({ project: next, historyIndex: historyIndex + 1 });
+      scheduleSave(next);
+    },
+    jumpToHistory: (index) => {
+      const { history, project } = get();
+      const target = history[index];
+      if (!project || !target) return;
+      const next: StudioProject = {
+        ...project,
+        pages: deepClone(target.pages),
+        activePageId: target.activePageId,
+        components: deepClone(target.components),
+        collections: deepClone(target.collections),
+        variables: deepClone(target.variables),
+        settings: deepClone(target.settings),
+        updatedAt: Date.now(),
+      };
+      set({ project: next, historyIndex: index });
+      scheduleSave(next);
+    },
+
+    // === PAGES ===
+    setActivePage: (pageId) => {
+      const cur = get().project;
+      if (!cur) return;
+      const pg = cur.pages.find((p) => p.id === pageId);
+      if (!pg) return;
+      commitProject((d) => { d.activePageId = pageId; }, `Page : ${pg.name}`, true);
+      set({ selectedNodeIds: [], activeSequenceId: pg.sequences[0]?.id || null, timelineTimeMs: 0, timelinePlaying: false });
+    },
+    addPage: (name, opts) => {
+      commitProject((d) => {
+        const root = createNode('main', null, {
+          id: uid('root'),
+          name: 'Page (Body)',
+          styles: { width: '100%', minHeight: '100vh', backgroundColor: '#090b12', color: '#f8fafc', display: 'flex', flexDirection: 'column', paddingTop: '0px', paddingBottom: '0px', paddingLeft: '0px', paddingRight: '0px', borderWidth: '0px', borderRadius: '0px' },
+        });
+        const pg: StudioPage = {
+          id: uid('pg'),
+          name: name.trim() || 'Nouvelle page',
+          folder: opts?.folder || '/',
+          isHome: false,
+          is404: opts?.is404,
+          isDynamic: opts?.isDynamic,
+          dynamicCollectionId: opts?.dynamicCollectionId,
+          transition: 'fade',
+          rootNodeId: root.id,
+          nodes: { [root.id]: root },
+          sequences: [],
+          interactions: [],
+          seo: {
+            title: `${name} — ${d.settings.siteTitle}`,
+            description: d.settings.siteDescription,
+            slug: opts?.is404 ? '404' : slugify(name),
+          },
+          order: d.pages.length,
+        };
+        d.pages.push(pg);
+        d.activePageId = pg.id;
+      }, `Nouvelle page : ${name}`);
+      set({ selectedNodeIds: [] });
+      get().pushToast('success', `Page « ${name} » ajoutée`);
+    },
+    duplicatePage: (pageId) => {
+      commitProject((d) => {
+        const orig = d.pages.find((p) => p.id === pageId);
+        if (!orig) return;
+        const copy = deepClone(orig);
+        copy.id = uid('pg');
+        copy.name = `${orig.name} (copie)`;
+        copy.isHome = false;
+        copy.seo.slug = `${orig.seo.slug}-copie`;
+        copy.order = d.pages.length;
+        d.pages.push(copy);
+        d.activePageId = copy.id;
+      }, 'Dupliquer page');
+    },
+    deletePage: (pageId) => {
+      const cur = get().project;
+      if (!cur || cur.pages.length <= 1) {
+        get().pushToast('warning', 'Impossible de supprimer la dernière page');
+        return;
+      }
+      commitProject((d) => {
+        d.pages = d.pages.filter((p) => p.id !== pageId);
+        if (!d.pages.some((p) => p.isHome)) d.pages[0].isHome = true;
+        if (d.activePageId === pageId) d.activePageId = d.pages[0].id;
+      }, 'Supprimer page');
+      set({ selectedNodeIds: [] });
+    },
+    updatePage: (pageId, patch) => {
+      commitProject((d) => {
+        const pg = d.pages.find((p) => p.id === pageId);
+        if (!pg) return;
+        Object.assign(pg, patch);
+        if (patch.seo) pg.seo = { ...pg.seo, ...patch.seo };
+      }, 'Modifier page');
+    },
+    setHomePage: (pageId) => {
+      commitProject((d) => {
+        d.pages.forEach((p) => { p.isHome = p.id === pageId; });
+      }, 'Définir page d’accueil');
+    },
+    reorderPages: (fromIdx, toIdx) => {
+      commitProject((d) => {
+        const [moved] = d.pages.splice(fromIdx, 1);
+        d.pages.splice(toIdx, 0, moved);
+        d.pages.forEach((p, i) => { p.order = i; });
+      }, 'Réorganiser pages');
+    },
+
+    // === NŒUDS / ÉLÉMENTS ===
+    selectNodes: (ids, append = false) => {
+      if (!append) {
+        set({ selectedNodeIds: [...new Set(ids)] });
+        return;
+      }
+      set((s) => {
+        const next = new Set(s.selectedNodeIds);
+        ids.forEach((id) => {
+          if (next.has(id)) next.delete(id);
+          else next.add(id);
+        });
+        return { selectedNodeIds: [...next] };
+      });
+    },
+    setHoveredNode: (hoveredNodeId) => set({ hoveredNodeId }),
+    addElement: (type, parentId, overrides) => {
+      const cur = get().project;
+      const pg = getActivePage(cur);
+      if (!cur || !pg) return null;
+
+      let targetParentId = parentId ?? get().selectedNodeIds[0] ?? pg.rootNodeId;
+      const candidate = pg.nodes[targetParentId];
+      const isContainerType = (t: ElementType) =>
+        ['main', 'section', 'container', 'div', 'header', 'footer', 'nav', 'article', 'aside', 'figure', 'group', 'grid', 'flex', 'columns', 'row', 'stack', 'wrapper', 'form'].includes(t);
+      if (!candidate || !isContainerType(candidate.type)) {
+        targetParentId = candidate?.parentId || pg.rootNodeId;
+      }
+
+      const node = createNode(type, targetParentId, overrides);
+      commitProject((d) => {
+        const page = getActivePage(d)!;
+        page.nodes[node.id] = node;
+        const parent = page.nodes[targetParentId] || page.nodes[page.rootNodeId];
+        parent.childrenIds.push(node.id);
+      }, `Ajouter ${node.name}`);
+      set({ selectedNodeIds: [node.id] });
+      return node.id;
+    },
+    insertSectionTemplate: (templateId) => {
+      const tpl = SECTION_TEMPLATES.find((s) => s.id === templateId);
+      if (!tpl) return;
+      let createdRoot = '';
+      commitProject((d) => {
+        const page = getActivePage(d)!;
+        const built = tpl.build(page.rootNodeId);
+        Object.assign(page.nodes, built.nodes);
+        page.nodes[page.rootNodeId].childrenIds.push(built.rootId);
+        createdRoot = built.rootId;
+      }, `Insérer section : ${tpl.name}`);
+      if (createdRoot) set({ selectedNodeIds: [createdRoot] });
+      get().pushToast('success', `Section « ${tpl.name} » insérée`);
+    },
+    updateNode: (nodeId, patch, label = 'Modifier élément', skipHistory = false) => {
+      commitProject((d) => {
+        const page = getActivePage(d);
+        const node = page?.nodes[nodeId];
+        if (!node) return;
+        Object.assign(node, patch);
+      }, label, skipHistory);
+    },
+    updateNodeStyles: (nodeId, stylePatch, target = 'auto', skipHistory = false) => {
+      const bpId = get().activeBreakpointId;
+      const stateId = get().activeStateId;
+      const cur = get().project;
+      const isBaseBp = cur?.settings.breakpoints.find((b) => b.id === bpId)?.isBase ?? true;
+
+      commitProject((d) => {
+        const page = getActivePage(d);
+        const node = page?.nodes[nodeId];
+        if (!node) return;
+
+        if (target === 'state' || (target === 'auto' && stateId !== 'normal')) {
+          node.stateStyles[stateId] = { ...(node.stateStyles[stateId] || {}), ...stylePatch };
+        } else if (target === 'base' || isBaseBp) {
+          node.styles = { ...node.styles, ...stylePatch };
+        } else {
+          node.responsiveStyles[bpId] = { ...(node.responsiveStyles[bpId] || {}), ...stylePatch };
+        }
+
+        // Propagation vers les instances si un composant est lié
+        if (node.componentId) {
+          const comp = d.components.find((c) => c.id === node.componentId);
+          if (comp) comp.updatedAt = Date.now();
+        }
+      }, 'Modifier style', skipHistory);
+    },
+    resetResponsiveOverride: (nodeId, prop) => {
+      const bpId = get().activeBreakpointId;
+      commitProject((d) => {
+        const node = getActivePage(d)?.nodes[nodeId];
+        if (node?.responsiveStyles[bpId]) {
+          delete node.responsiveStyles[bpId][prop];
+        }
+      }, 'Réinitialiser surcharge responsive');
+    },
+    toggleNodeHiddenAtBreakpoint: (nodeId) => {
+      const bpId = get().activeBreakpointId;
+      commitProject((d) => {
+        const node = getActivePage(d)?.nodes[nodeId];
+        if (!node) return;
+        node.responsiveHidden[bpId] = !node.responsiveHidden[bpId];
+      }, 'Visibilité responsive');
+    },
+    updateNodeContent: (nodeId, contentPatch, skipHistory = false) => {
+      commitProject((d) => {
+        const node = getActivePage(d)?.nodes[nodeId];
+        if (!node) return;
+        node.content = { ...node.content, ...contentPatch };
+      }, 'Modifier contenu', skipHistory);
+    },
+    updateNodeAccessibility: (nodeId, patch) => {
+      commitProject((d) => {
+        const node = getActivePage(d)?.nodes[nodeId];
+        if (!node) return;
+        node.accessibility = { ...node.accessibility, ...patch };
+      }, 'Modifier accessibilité');
+    },
+    deleteNodes: (ids) => {
+      const page = getActivePage(get().project);
+      if (!page) return;
+      const toDelete = ids.filter((id) => id !== page.rootNodeId && page.nodes[id]);
+      if (toDelete.length === 0) return;
+      commitProject((d) => {
+        const pg = getActivePage(d)!;
+        const allIds = new Set<string>();
+        toDelete.forEach((id) => collectSubtreeIds(pg.nodes, id).forEach((x) => allIds.add(x)));
+        allIds.forEach((id) => {
+          const n = pg.nodes[id];
+          if (n?.parentId && pg.nodes[n.parentId]) {
+            pg.nodes[n.parentId].childrenIds = pg.nodes[n.parentId].childrenIds.filter((c) => c !== id);
+          }
+          delete pg.nodes[id];
+        });
+        pg.sequences.forEach((s) => {
+          s.tracks = s.tracks.filter((t) => !allIds.has(t.nodeId));
+        });
+      }, 'Supprimer élément(s)');
+      set({ selectedNodeIds: [] });
+    },
+    duplicateNodes: (ids) => {
+      const page = getActivePage(get().project);
+      if (!page) return;
+      const newSelected: string[] = [];
+      commitProject((d) => {
+        const pg = getActivePage(d)!;
+        ids.forEach((id) => {
+          const orig = pg.nodes[id];
+          if (!orig || !orig.parentId || id === pg.rootNodeId) return;
+          const parent = pg.nodes[orig.parentId];
+          if (!parent) return;
+          const cloned = cloneSubtreeWithNewIds(pg.nodes, id, orig.parentId);
+          cloned.nodes[cloned.rootId].name = `${orig.name} (copie)`;
+          Object.assign(pg.nodes, cloned.nodes);
+          const idx = parent.childrenIds.indexOf(id);
+          parent.childrenIds.splice(idx + 1, 0, cloned.rootId);
+          newSelected.push(cloned.rootId);
+        });
+      }, 'Dupliquer élément(s)');
+      if (newSelected.length) set({ selectedNodeIds: newSelected });
+    },
+    copyNodes: (ids) => {
+      const pg = getActivePage(get().project);
+      if (!pg || !ids.length) return;
+      const firstId = ids[0];
+      if (!pg.nodes[firstId] || firstId === pg.rootNodeId) return;
+      const cloned = cloneSubtreeWithNewIds(pg.nodes, firstId, null);
+      set({ clipboardNodes: cloned });
+      get().pushToast('info', 'Élément copié');
+    },
+    pasteNodes: (targetParentId) => {
+      const clip = get().clipboardNodes;
+      const pg = getActivePage(get().project);
+      if (!clip || !pg) return;
+      const fresh = cloneSubtreeWithNewIds(clip.nodes, clip.rootId, targetParentId || pg.rootNodeId);
+      const pid = targetParentId && pg.nodes[targetParentId] ? targetParentId : pg.rootNodeId;
+      commitProject((d) => {
+        const page = getActivePage(d)!;
+        fresh.nodes[fresh.rootId].parentId = pid;
+        Object.assign(page.nodes, fresh.nodes);
+        page.nodes[pid].childrenIds.push(fresh.rootId);
+      }, 'Coller élément');
+      set({ selectedNodeIds: [fresh.rootId] });
+    },
+    copyStyles: (nodeId) => {
+      const node = getActivePage(get().project)?.nodes[nodeId];
+      if (!node) return;
+      set({ clipboardStyles: deepClone(node.styles) });
+      get().pushToast('info', 'Styles copiés');
+    },
+    pasteStyles: (targetIds) => {
+      const st = get().clipboardStyles;
+      if (!st || !targetIds.length) return;
+      commitProject((d) => {
+        const pg = getActivePage(d)!;
+        targetIds.forEach((id) => {
+          if (pg.nodes[id]) pg.nodes[id].styles = { ...pg.nodes[id].styles, ...deepClone(st) };
+        });
+      }, 'Coller styles');
+      get().pushToast('success', 'Styles appliqués');
+    },
+    groupNodes: (ids) => {
+      const pg = getActivePage(get().project);
+      if (!pg || ids.length < 2) return;
+      const valid = ids.filter((id) => id !== pg.rootNodeId && pg.nodes[id]);
+      if (valid.length < 2) return;
+      const firstParentId = pg.nodes[valid[0]].parentId || pg.rootNodeId;
+      const groupNode = createNode('group', firstParentId, {
+        name: 'Groupe',
+        styles: { display: 'flex', flexDirection: 'column', gap: '12px', width: '100%' },
+      });
+      commitProject((d) => {
+        const page = getActivePage(d)!;
+        const parent = page.nodes[firstParentId];
+        const insertIdx = Math.max(0, parent.childrenIds.indexOf(valid[0]));
+        page.nodes[groupNode.id] = groupNode;
+        valid.forEach((id) => {
+          const n = page.nodes[id];
+          if (!n || !n.parentId) return;
+          page.nodes[n.parentId].childrenIds = page.nodes[n.parentId].childrenIds.filter((c) => c !== id);
+          n.parentId = groupNode.id;
+          groupNode.childrenIds.push(id);
+        });
+        parent.childrenIds.splice(insertIdx, 0, groupNode.id);
+      }, 'Grouper sélection');
+      set({ selectedNodeIds: [groupNode.id] });
+    },
+    ungroupNode: (groupId) => {
+      const pg = getActivePage(get().project);
+      const grp = pg?.nodes[groupId];
+      if (!pg || !grp || !grp.parentId || groupId === pg.rootNodeId) return;
+      const kids = [...grp.childrenIds];
+      commitProject((d) => {
+        const page = getActivePage(d)!;
+        const g = page.nodes[groupId];
+        const parent = page.nodes[g.parentId!];
+        const idx = parent.childrenIds.indexOf(groupId);
+        g.childrenIds.forEach((cid) => {
+          if (page.nodes[cid]) page.nodes[cid].parentId = parent.id;
+        });
+        parent.childrenIds.splice(idx, 1, ...g.childrenIds);
+        delete page.nodes[groupId];
+      }, 'Dégrouper');
+      set({ selectedNodeIds: kids });
+    },
+    reparentNode: (nodeId, newParentId, index) => {
+      const pg = getActivePage(get().project);
+      if (!pg || nodeId === pg.rootNodeId || nodeId === newParentId) return;
+      if (!pg.nodes[nodeId] || !pg.nodes[newParentId]) return;
+      if (isDescendant(pg.nodes, newParentId, nodeId)) return;
+      commitProject((d) => {
+        const page = getActivePage(d)!;
+        const node = page.nodes[nodeId];
+        if (node.parentId && page.nodes[node.parentId]) {
+          page.nodes[node.parentId].childrenIds = page.nodes[node.parentId].childrenIds.filter((c) => c !== nodeId);
+        }
+        node.parentId = newParentId;
+        const target = page.nodes[newParentId];
+        if (index !== undefined) target.childrenIds.splice(index, 0, nodeId);
+        else target.childrenIds.push(nodeId);
+      }, 'Déplacer calque');
+    },
+    reorderNodeZ: (nodeId, dir) => {
+      commitProject((d) => {
+        const pg = getActivePage(d)!;
+        const node = pg.nodes[nodeId];
+        if (!node?.parentId) return;
+        const list = pg.nodes[node.parentId].childrenIds;
+        const i = list.indexOf(nodeId);
+        if (i < 0) return;
+        list.splice(i, 1);
+        if (dir === 'front') list.push(nodeId);
+        else if (dir === 'back') list.unshift(nodeId);
+        else if (dir === 'forward') list.splice(Math.min(list.length, i + 1), 0, nodeId);
+        else list.splice(Math.max(0, i - 1), 0, nodeId);
+      }, 'Ordre des calques');
+    },
+    alignSelected: (mode) => {
+      const ids = get().selectedNodeIds;
+      if (!ids.length) return;
+      commitProject((d) => {
+        const pg = getActivePage(d)!;
+        ids.forEach((id, idx) => {
+          const n = pg.nodes[id];
+          if (!n) return;
+          if (mode === 'left') n.styles = { ...n.styles, alignSelf: 'flex-start', marginLeft: '0px', marginRight: 'auto' };
+          if (mode === 'center-x') n.styles = { ...n.styles, alignSelf: 'center', marginLeft: 'auto', marginRight: 'auto' };
+          if (mode === 'right') n.styles = { ...n.styles, alignSelf: 'flex-end', marginLeft: 'auto', marginRight: '0px' };
+          if (mode === 'top') n.styles = { ...n.styles, alignSelf: 'flex-start' };
+          if (mode === 'center-y') n.styles = { ...n.styles, alignSelf: 'center' };
+          if (mode === 'bottom') n.styles = { ...n.styles, alignSelf: 'flex-end' };
+          if (mode === 'distribute-x' && n.styles.position === 'absolute') {
+            n.styles = { ...n.styles, left: `${60 + idx * 180}px` };
+          }
+          if (mode === 'distribute-y' && n.styles.position === 'absolute') {
+            n.styles = { ...n.styles, top: `${60 + idx * 120}px` };
+          }
+        });
+      }, `Alignement : ${mode}`);
+    },
+    replaceActivePageNodes: (nodes, label) => {
+      commitProject((d) => {
+        const pg = getActivePage(d);
+        if (!pg) return;
+        pg.nodes = nodes;
+      }, label);
+    },
+
+    // === ANIMATIONS & TIMELINE ===
+    triggerPreviewAnimations: () => set((s) => ({ previewAnimNonce: s.previewAnimNonce + 1 })),
+    addNodeAnimation: (nodeId, anim) => {
+      commitProject((d) => {
+        const node = getActivePage(d)?.nodes[nodeId];
+        if (!node) return;
+        node.animations.push(anim);
+      }, `Ajouter animation : ${anim.name}`);
+      get().triggerPreviewAnimations();
+    },
+    updateNodeAnimation: (nodeId, animId, patch) => {
+      commitProject((d) => {
+        const node = getActivePage(d)?.nodes[nodeId];
+        const a = node?.animations.find((x) => x.id === animId);
+        if (a) Object.assign(a, patch);
+      }, 'Modifier animation');
+      get().triggerPreviewAnimations();
+    },
+    removeNodeAnimation: (nodeId, animId) => {
+      commitProject((d) => {
+        const node = getActivePage(d)?.nodes[nodeId];
+        if (!node) return;
+        node.animations = node.animations.filter((a) => a.id !== animId);
+      }, 'Supprimer animation');
+    },
+    setActiveSequence: (activeSequenceId) => set({ activeSequenceId, timelineTimeMs: 0, timelinePlaying: false }),
+    addSequence: (name, scope = 'global') => {
+      const id = uid('seq');
+      commitProject((d) => {
+        const pg = getActivePage(d)!;
+        pg.sequences.push({
+          id,
+          name: name.trim() || 'Nouvelle séquence',
+          duration: 3000,
+          tracks: [],
+          markers: [{ id: uid('mk'), time: 0, label: 'Début', color: '#22d3ee' }],
+          scope,
+          loop: false,
+          speed: 1,
+          autoPlay: false,
+          trigger: 'manual',
+        });
+      }, `Nouvelle séquence : ${name}`);
+      set({ activeSequenceId: id, timelineTimeMs: 0 });
+    },
+    deleteSequence: (id) => {
+      commitProject((d) => {
+        const pg = getActivePage(d)!;
+        pg.sequences = pg.sequences.filter((s) => s.id !== id);
+      }, 'Supprimer séquence');
+      const pg = getActivePage(get().project);
+      set({ activeSequenceId: pg?.sequences[0]?.id || null });
+    },
+    updateSequence: (id, patch) => {
+      commitProject((d) => {
+        const s = getActivePage(d)?.sequences.find((x) => x.id === id);
+        if (s) Object.assign(s, patch);
+      }, 'Modifier séquence');
+    },
+    addTimelineTrack: (seqId, nodeId, property) => {
+      const curTime = get().timelineTimeMs;
+      commitProject((d) => {
+        const seq = getActivePage(d)?.sequences.find((x) => x.id === seqId);
+        if (!seq) return;
+        const colors = ['#22d3ee', '#818cf8', '#a855f7', '#10b981', '#f59e0b', '#f43f5e'];
+        const defVal = property === 'opacity' || property === 'scaleX' || property === 'scaleY' || property === 'brightness' || property === 'contrast' || property === 'saturate' ? 1 : property === 'color' || property === 'backgroundColor' ? '#6366f1' : 0;
+        const endVal = property === 'opacity' ? 0 : property === 'translateY' ? -40 : property === 'translateX' ? 60 : property === 'rotate' ? 15 : property === 'scaleX' || property === 'scaleY' ? 1.15 : property === 'blur' ? 8 : defVal;
+        seq.tracks.push({
+          id: uid('tr'),
+          nodeId,
+          property,
+          locked: false,
+          hidden: false,
+          color: colors[seq.tracks.length % colors.length],
+          keyframes: [
+            { id: uid('kf'), time: curTime, value: defVal, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+            { id: uid('kf'), time: Math.min(seq.duration, curTime + 800), value: endVal, easing: 'ease' },
+          ],
+        });
+      }, `Ajouter piste ${property}`);
+    },
+    deleteTimelineTrack: (seqId, trackId) => {
+      commitProject((d) => {
+        const seq = getActivePage(d)?.sequences.find((x) => x.id === seqId);
+        if (seq) seq.tracks = seq.tracks.filter((t) => t.id !== trackId);
+      }, 'Supprimer piste');
+    },
+    toggleTrackFlag: (seqId, trackId, flag) => {
+      commitProject((d) => {
+        const tr = getActivePage(d)?.sequences.find((x) => x.id === seqId)?.tracks.find((t) => t.id === trackId);
+        if (tr) tr[flag] = !tr[flag];
+      }, 'Option piste', true);
+    },
+    addKeyframe: (seqId, trackId, time, value, easing = 'cubic-bezier(0.22, 1, 0.36, 1)') => {
+      commitProject((d) => {
+        const tr = getActivePage(d)?.sequences.find((x) => x.id === seqId)?.tracks.find((t) => t.id === trackId);
+        if (!tr || tr.locked) return;
+        tr.keyframes.push({ id: uid('kf'), time: Math.max(0, Math.round(time)), value, easing });
+        tr.keyframes.sort((a, b) => a.time - b.time);
+      }, 'Ajouter keyframe');
+    },
+    updateKeyframe: (seqId, trackId, kfId, patch, skipHistory = false) => {
+      commitProject((d) => {
+        const tr = getActivePage(d)?.sequences.find((x) => x.id === seqId)?.tracks.find((t) => t.id === trackId);
+        const kf = tr?.keyframes.find((k) => k.id === kfId);
+        if (!kf || tr?.locked) return;
+        Object.assign(kf, patch);
+        tr!.keyframes.sort((a, b) => a.time - b.time);
+      }, 'Modifier keyframe', skipHistory);
+    },
+    deleteKeyframe: (seqId, trackId, kfId) => {
+      commitProject((d) => {
+        const tr = getActivePage(d)?.sequences.find((x) => x.id === seqId)?.tracks.find((t) => t.id === trackId);
+        if (tr && !tr.locked) tr.keyframes = tr.keyframes.filter((k) => k.id !== kfId);
+      }, 'Supprimer keyframe');
+    },
+    addTimelineMarker: (seqId, time, label) => {
+      commitProject((d) => {
+        const seq = getActivePage(d)?.sequences.find((x) => x.id === seqId);
+        if (seq) seq.markers.push({ id: uid('mk'), time, label, color: '#f59e0b' });
+      }, 'Ajouter marqueur');
+    },
+    setTimelineTime: (timelineTimeMs) => set({ timelineTimeMs: Math.max(0, timelineTimeMs) }),
+    setTimelinePlaying: (timelinePlaying) => set({ timelinePlaying }),
+    setTimelineZoom: (timelineZoom) => set({ timelineZoom: Math.max(80, Math.min(800, timelineZoom)) }),
+    setTimelineSpeed: (timelineSpeed) => set({ timelineSpeed }),
+    setTimelineLoop: (timelineLoop) => set({ timelineLoop }),
+
+    // === INTERACTIONS & VARIABLES ===
+    addInteractionRule: (rule) => {
+      commitProject((d) => {
+        getActivePage(d)?.interactions.push(rule);
+      }, `Interaction : ${rule.name}`);
+    },
+    updateInteractionRule: (id, patch) => {
+      commitProject((d) => {
+        const pg = getActivePage(d);
+        const r = pg?.interactions.find((x) => x.id === id);
+        if (r) Object.assign(r, patch);
+      }, 'Modifier interaction');
+    },
+    deleteInteractionRule: (id) => {
+      commitProject((d) => {
+        const pg = getActivePage(d);
+        if (pg) pg.interactions = pg.interactions.filter((x) => x.id !== id);
+      }, 'Supprimer interaction');
+    },
+    addVariable: (variable) => {
+      commitProject((d) => { d.variables.push(variable); }, `Variable : ${variable.name}`);
+    },
+    updateVariable: (id, patch) => {
+      commitProject((d) => {
+        const v = d.variables.find((x) => x.id === id);
+        if (v) Object.assign(v, patch);
+      }, 'Modifier variable');
+    },
+    deleteVariable: (id) => {
+      commitProject((d) => { d.variables = d.variables.filter((x) => x.id !== id); }, 'Supprimer variable');
+    },
+
+    // === COMPOSANTS ===
+    createComponentFromNode: (nodeId, name, scope = 'global') => {
+      const pg = getActivePage(get().project);
+      if (!pg || !pg.nodes[nodeId] || nodeId === pg.rootNodeId) return;
+      const cloned = cloneSubtreeWithNewIds(pg.nodes, nodeId, null);
+      const comp: StudioComponent = {
+        id: uid('cmp'),
+        name: name.trim() || pg.nodes[nodeId].name,
+        category: 'Général',
+        scope,
+        rootNodeId: cloned.rootId,
+        nodes: cloned.nodes,
+        variants: [{ id: uid('var'), name: 'Par défaut', styleOverrides: {}, contentOverrides: {} }],
+        props: [],
+        versions: [
+          { id: uid('ver'), timestamp: Date.now(), label: 'v1.0 Initial', snapshotNodes: deepClone(cloned.nodes), rootNodeId: cloned.rootId },
+        ],
+        slots: [],
+        updatedAt: Date.now(),
+      };
+      commitProject((d) => {
+        d.components.push(comp);
+        const orig = getActivePage(d)?.nodes[nodeId];
+        if (orig) orig.componentId = comp.id;
+      }, `Créer composant : ${comp.name}`);
+      get().pushToast('success', `Composant « ${comp.name} » enregistré`);
+    },
+    instantiateComponent: (componentId) => {
+      const cur = get().project;
+      const comp = cur?.components.find((c) => c.id === componentId);
+      const pg = getActivePage(cur);
+      if (!comp || !pg) return;
+      const fresh = cloneSubtreeWithNewIds(comp.nodes, comp.rootNodeId, pg.rootNodeId);
+      fresh.nodes[fresh.rootId].componentId = comp.id;
+      fresh.nodes[fresh.rootId].name = `${comp.name} (instance)`;
+      commitProject((d) => {
+        const page = getActivePage(d)!;
+        Object.assign(page.nodes, fresh.nodes);
+        page.nodes[page.rootNodeId].childrenIds.push(fresh.rootId);
+      }, `Insérer composant : ${comp.name}`);
+      set({ selectedNodeIds: [fresh.rootId] });
+    },
+    deleteComponent: (id) => {
+      commitProject((d) => { d.components = d.components.filter((c) => c.id !== id); }, 'Supprimer composant');
+    },
+    saveComponentVersion: (componentId, label) => {
+      commitProject((d) => {
+        const c = d.components.find((x) => x.id === componentId);
+        if (!c) return;
+        c.versions.unshift({
+          id: uid('ver'),
+          timestamp: Date.now(),
+          label: label || `v${c.versions.length + 1}.0`,
+          snapshotNodes: deepClone(c.nodes),
+          rootNodeId: c.rootNodeId,
+        });
+      }, 'Versionner composant');
+      get().pushToast('success', 'Version du composant sauvegardée');
+    },
+    restoreComponentVersion: (componentId, versionId) => {
+      commitProject((d) => {
+        const c = d.components.find((x) => x.id === componentId);
+        const v = c?.versions.find((x) => x.id === versionId);
+        if (!c || !v) return;
+        c.nodes = deepClone(v.snapshotNodes);
+        c.rootNodeId = v.rootNodeId;
+        c.updatedAt = Date.now();
+      }, 'Restaurer version composant');
+    },
+    addComponentVariant: (componentId, name) => {
+      commitProject((d) => {
+        const c = d.components.find((x) => x.id === componentId);
+        if (c) c.variants.push({ id: uid('var'), name, styleOverrides: {}, contentOverrides: {} });
+      }, 'Ajouter variante');
+    },
+    importComponentJson: (json) => {
+      try {
+        const comp = JSON.parse(json) as StudioComponent;
+        if (!comp.nodes || !comp.rootNodeId) throw new Error('JSON composant invalide');
+        comp.id = uid('cmp');
+        commitProject((d) => { d.components.push(comp); }, 'Importer composant');
+        get().pushToast('success', `Composant « ${comp.name} » importé`);
+      } catch (e) {
+        get().pushToast('error', 'Import composant échoué', (e as Error).message);
+      }
+    },
+
+    // === MÉDIAS ===
+    addAsset: (asset) => {
+      commitProject((d) => { d.assets.unshift(asset); }, `Importer média : ${asset.name}`, true);
+      get().pushToast('success', `Média « ${asset.name} » ajouté`);
+    },
+    updateAsset: (id, patch) => {
+      commitProject((d) => {
+        const a = d.assets.find((x) => x.id === id);
+        if (a) Object.assign(a, patch);
+      }, 'Modifier média', true);
+    },
+    deleteAsset: (id) => {
+      commitProject((d) => { d.assets = d.assets.filter((a) => a.id !== id); }, 'Supprimer média', true);
+    },
+    replaceAssetEverywhere: (oldId, newAsset) => {
+      commitProject((d) => {
+        d.assets = [newAsset, ...d.assets.filter((a) => a.id !== oldId)];
+        d.pages.forEach((p) => {
+          Object.values(p.nodes).forEach((n) => {
+            if (n.content.assetId === oldId) {
+              n.content.assetId = newAsset.id;
+              n.content.src = newAsset.url;
+            }
+          });
+        });
+      }, 'Remplacer média partout');
+      get().pushToast('success', 'Média remplacé sur toutes les pages');
+    },
+
+    // === CMS ===
+    addCollection: (name) => {
+      commitProject((d) => {
+        d.collections.push({
+          id: uid('col'),
+          name: name.trim() || 'Nouvelle collection',
+          slug: slugify(name),
+          fields: [
+            { id: uid('f'), name: 'Titre', key: 'title', type: 'text', required: true },
+            { id: uid('f'), name: 'Description', key: 'description', type: 'richtext' },
+            { id: uid('f'), name: 'Image', key: 'image', type: 'image' },
+          ],
+          items: [],
+        });
+      }, `Créer collection : ${name}`);
+    },
+    deleteCollection: (id) => {
+      commitProject((d) => { d.collections = d.collections.filter((c) => c.id !== id); }, 'Supprimer collection');
+    },
+    addCollectionField: (colId, name, type) => {
+      commitProject((d) => {
+        const c = d.collections.find((x) => x.id === colId);
+        if (!c) return;
+        c.fields.push({ id: uid('f'), name, key: slugify(name).replace(/-/g, '_'), type });
+      }, 'Ajouter champ CMS');
+    },
+    addCollectionItem: (colId, values) => {
+      commitProject((d) => {
+        const c = d.collections.find((x) => x.id === colId);
+        if (!c) return;
+        const firstStr = String(Object.values(values)[0] || `item-${c.items.length + 1}`);
+        c.items.unshift({
+          id: uid('ci'),
+          slug: slugify(firstStr),
+          status: 'draft',
+          values,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      }, 'Ajouter entrée CMS');
+    },
+    updateCollectionItem: (colId, itemId, patch) => {
+      commitProject((d) => {
+        const it = d.collections.find((x) => x.id === colId)?.items.find((i) => i.id === itemId);
+        if (it) {
+          Object.assign(it, patch);
+          it.updatedAt = Date.now();
+        }
+      }, 'Modifier entrée CMS');
+    },
+    deleteCollectionItem: (colId, itemId) => {
+      commitProject((d) => {
+        const c = d.collections.find((x) => x.id === colId);
+        if (c) c.items = c.items.filter((i) => i.id !== itemId);
+      }, 'Supprimer entrée CMS');
+    },
+
+    // === SETTINGS & CODE ===
+    updateSettings: (patch) => {
+      commitProject((d) => {
+        Object.assign(d.settings, patch);
+      }, 'Modifier paramètres projet');
+    },
+    upsertCustomFile: (file) => {
+      commitProject((d) => {
+        const idx = d.customFiles.findIndex((f) => f.id === file.id || f.path === file.path);
+        if (idx >= 0) d.customFiles[idx] = file;
+        else d.customFiles.push(file);
+      }, `Éditer fichier : ${file.path}`, true);
+    },
+    deleteCustomFile: (id) => {
+      commitProject((d) => { d.customFiles = d.customFiles.filter((f) => f.id !== id); }, 'Supprimer fichier code');
+    },
+  };
+});
+
+export function selectActivePage(state: StudioState): StudioPage | null {
+  return getActivePage(state.project);
+}
+
+export function selectPrimaryNode(state: StudioState): StudioNode | null {
+  const pg = getActivePage(state.project);
+  const id = state.selectedNodeIds[0];
+  if (!pg || !id) return null;
+  return pg.nodes[id] || null;
+}
